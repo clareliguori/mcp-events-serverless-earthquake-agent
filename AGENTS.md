@@ -443,9 +443,31 @@ it runs as part of `npm test`.
 
   FIFO tradeoff to know: a failing message blocks its own message group until it
   succeeds or dead-letters, so one poison event delays that customer's later
-  events for up to `maxReceiveCount` x `visibilityTimeout`.
+  events for up to `maxReceiveCount` x `visibilityTimeout` (6 x 300s = 30
+  minutes). `maxReceiveCount` is 6 rather than the 3 in Requirement 15.2
+  because Bedrock outages lasting 10-15 minutes, with every call failing,
+  dead-lettered events that a later delivery would have processed.
+- **A briefing is complete once `save_report` succeeds.** After the tool call,
+  Strands makes one more model call for a final reply that the agent never uses.
+  If that call fails or the 90s guard fires, `processBriefingEvent` cancels the
+  agent, logs at INFO, and still clears the conversation, stamps
+  `lastBriefingAt`, and records the trigger as processed. Before this, such a
+  failure was retried by SQS, which wrote a duplicate report and left the
+  earthquakes in the conversation to be counted again by the next briefing.
 - **Idempotency** is enforced via a bounded `processedEventIds` window in the
   session metadata (`agent/src/accumulate.ts`), not just `lastEventId`.
+- **Deregistration unsubscribes from both MCP servers.** When a customer config
+  is deleted or set `active: false`, the Subscription Manager
+  (`register.ts` `deregisterCustomer`) calls `events/unsubscribe` for each
+  active subscription and marks the Data API record `expired`. The SDK resolves
+  unsubscribe from the same key subscribe derived —
+  `(principal, delivery.url, name, params)`, params canonicalized — and does not
+  accept the subscription id, so the params must be rebuilt *exactly* from the
+  stored record (`filterParams` -> USGS `inputSchema` with undefined fields
+  dropped, `schedule` -> `{ intervalHours }`, plus `customerId`). If you change
+  what `events/subscribe` sends, change `unsubscribeTargetFor` with it;
+  `register.test.ts` has a round-trip test for this. Before this existed,
+  deleting a customer left both servers delivering to it until the 2h TTL.
 - **The accumulator can degenerate if briefings stop.** The conversation history
   *is* the accumulator, and it is only cleared when a briefing succeeds. If
   briefings stall, the conversation grows unbounded (bounded only by

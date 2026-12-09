@@ -22,6 +22,8 @@
  * - skips a duplicate trigger (idempotency) without invoking the LLM,
  * - skips when there are no earthquake observations (no empty report),
  * - throws (for SQS retry) when the Data API write fails, persisting nothing.
+ * - once save_report has succeeded, finalizes the briefing even if the trailing
+ *   model call fails or times out, so a retry cannot write a duplicate report.
  */
 
 import {
@@ -196,6 +198,33 @@ class ToolCallingModel extends Model {
     };
     yield { type: "modelContentBlockStopEvent" };
     yield { type: "modelMessageStopEvent", stopReason: "endTurn" };
+  }
+}
+
+/**
+ * A model that calls save_report and then misbehaves on the trailing turn, the
+ * way Bedrock did on 2026-10-19: `fail` throws a server error, `hang` never
+ * responds (so the 90s invoke guard fires). With `failFirst`, it throws before
+ * calling any tool.
+ */
+class SaveThenFailModel extends ToolCallingModel {
+  constructor(private readonly mode: "fail" | "hang" | "failFirst") {
+    super();
+  }
+
+  override async *stream(
+    messages: Message[],
+    options?: StreamOptions,
+  ): AsyncIterable<ModelStreamEvent> {
+    const turn = this.callCount + 1;
+    if (this.mode === "failFirst" || turn > 1) {
+      this.callCount = turn;
+      if (this.mode === "hang") {
+        await new Promise<never>(() => undefined);
+      }
+      throw new Error("Bedrock is unable to process your request.");
+    }
+    yield* super.stream(messages, options);
   }
 }
 
@@ -604,6 +633,28 @@ describe("processBriefingEvent", () => {
     expect(persistedSnapshot()).toBeUndefined();
   });
 
+  it("throws and persists nothing when the model fails before save_report", async () => {
+    setModelForTesting(new SaveThenFailModel("failFirst"));
+    const writer = vi.fn(
+      async (): Promise<ReportWriteResult> => ({ statusCode: 201, body: "{}" }),
+    );
+    setReportWriterForTesting(writer);
+    s3Mock
+      .on(GetObjectCommand, { Key: sessionKey() })
+      .resolves({ Body: streamBody(JSON.stringify(snapshotWithTwoQuakes())) });
+
+    await expect(
+      processBriefingEvent({
+        customerId: CUSTOMER_ID,
+        config: makeConfig(),
+        event: makeEvent(),
+      }),
+    ).rejects.toThrow(/unable to process/);
+
+    expect(writer).not.toHaveBeenCalled();
+    expect(persistedSnapshot()).toBeUndefined();
+  });
+
   it("throws and persists nothing when the LLM never calls save_report", async () => {
     setModelForTesting(new NoToolModel());
     const writer = vi.fn(
@@ -624,5 +675,88 @@ describe("processBriefingEvent", () => {
 
     expect(writer).not.toHaveBeenCalled();
     expect(persistedSnapshot()).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Failure after the report is saved (no duplicate reports on retry)
+// ---------------------------------------------------------------------------
+
+describe("processBriefingEvent after save_report", () => {
+  /** Run one briefing with the given model and return what it produced. */
+  async function runBriefing(model: Model) {
+    setModelForTesting(model);
+    const writer = vi.fn(
+      async (): Promise<ReportWriteResult> => ({ statusCode: 201, body: "{}" }),
+    );
+    setReportWriterForTesting(writer);
+    s3Mock
+      .on(GetObjectCommand, { Key: sessionKey() })
+      .resolves({ Body: streamBody(JSON.stringify(snapshotWithTwoQuakes())) });
+    const result = await processBriefingEvent({
+      customerId: CUSTOMER_ID,
+      config: makeConfig(),
+      event: makeEvent(),
+    });
+    return { result, writer };
+  }
+
+  /** The briefing must be finalized exactly as on the happy path. */
+  function expectFinalized(): void {
+    const snapshot = persistedSnapshot();
+    expect(snapshot).toBeDefined();
+    const data = snapshot!.data as unknown as {
+      messages: unknown[];
+      state: Record<string, SessionMetadata>;
+    };
+    expect(data.messages).toHaveLength(0);
+    const metadata = data.state[SESSION_METADATA_KEY];
+    expect(metadata.lastBriefingAt).not.toBeNull();
+    // Recorded as processed, so an SQS redelivery is skipped as a duplicate
+    // instead of writing a second report.
+    expect(metadata.processedEventIds).toContain(BRIEFING_EVENT_ID);
+  }
+
+  it("finalizes the briefing when the model call after save_report fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+    const { result, writer } = await runBriefing(new SaveThenFailModel("fail"));
+
+    expect(result.status).toBe("generated");
+    expect(writer).toHaveBeenCalledTimes(1);
+    expectFinalized();
+    // The briefing succeeded, so nothing may reach the log-error alarm.
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      "Briefing report saved; ignoring failure after save_report",
+      expect.objectContaining({ error: expect.stringContaining("unable to process") }),
+    );
+    warn.mockRestore();
+    error.mockRestore();
+    info.mockRestore();
+  });
+
+  it("finalizes the briefing when the invoke times out after save_report", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      const pending = runBriefing(new SaveThenFailModel("hang"));
+      await vi.advanceTimersByTimeAsync(90_000);
+      const { result, writer } = await pending;
+
+      expect(result.status).toBe("generated");
+      expect(writer).toHaveBeenCalledTimes(1);
+      expectFinalized();
+      expect(info).toHaveBeenCalledWith(
+        "Briefing report saved; ignoring failure after save_report",
+        expect.objectContaining({ error: expect.stringContaining("timed out") }),
+      );
+    } finally {
+      info.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

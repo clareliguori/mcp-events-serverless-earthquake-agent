@@ -23,25 +23,33 @@
  * - stream parsing: non-INSERT, missing image, invalid, and inactive records
  *   are ignored; a valid INSERT is registered; a failed registration is
  *   reported as a batch item failure.
+ * - deregistration: a REMOVE (or deactivation) unsubscribes each active
+ *   subscription from its MCP server using the exact key it was subscribed
+ *   with, marks the record expired, tolerates an already-gone subscription,
+ *   and reports a failure for redrive rather than swallowing it.
  */
 
 import type { CustomerConfig, SubscribeResult } from "@mcp-events/shared";
 import { whsecSecretSchema } from "@mcp-events/shared";
 import type { DynamoDBStreamEvent } from "aws-lambda";
 import { marshall } from "@aws-sdk/util-dynamodb";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   type DataApiResult,
   type ExistingSubscription,
   type McpSubscribeParams,
+  type McpUnsubscribeParams,
   type SubscriptionCreateBody,
+  deregisterCustomer,
   handleRegistrationStream,
   parseStreamRecord,
   registerCustomer,
   setExistingSubscriptionsLoaderForTesting,
   setMcpSubscriberForTesting,
+  setMcpUnsubscriberForTesting,
   setSleepForTesting,
+  setSubscriptionStatusUpdaterForTesting,
   setSubscriptionStoreForTesting,
 } from "./register.js";
 
@@ -84,13 +92,23 @@ interface StoreCall {
   body: SubscriptionCreateBody;
 }
 
+/** Record unsubscribe calls + the key params they were issued with. */
+interface UnsubscribeCall {
+  serverUrl: string;
+  params: McpUnsubscribeParams;
+}
+
 let subscribeCalls: SubscribeCall[];
 let storeCalls: StoreCall[];
+let unsubscribeCalls: UnsubscribeCall[];
+let statusUpdates: { subscriptionId: string; status: string }[];
 let sleeps: number[];
 
 beforeEach(() => {
   subscribeCalls = [];
   storeCalls = [];
+  unsubscribeCalls = [];
+  statusUpdates = [];
   sleeps = [];
 
   process.env.DATA_API_URL = DATA_API_URL;
@@ -118,6 +136,14 @@ beforeEach(() => {
     return Promise.resolve(result);
   });
   setExistingSubscriptionsLoaderForTesting(() => Promise.resolve([]));
+  setMcpUnsubscriberForTesting((serverUrl, params) => {
+    unsubscribeCalls.push({ serverUrl, params });
+    return Promise.resolve("unsubscribed");
+  });
+  setSubscriptionStatusUpdaterForTesting((subscriptionId, status) => {
+    statusUpdates.push({ subscriptionId, status });
+    return Promise.resolve({ statusCode: 200, body: "" });
+  });
   setSleepForTesting(async (ms) => {
     sleeps.push(ms);
   });
@@ -127,6 +153,8 @@ afterEach(() => {
   setMcpSubscriberForTesting(undefined);
   setSubscriptionStoreForTesting(undefined);
   setExistingSubscriptionsLoaderForTesting(undefined);
+  setMcpUnsubscriberForTesting(undefined);
+  setSubscriptionStatusUpdaterForTesting(undefined);
   setSleepForTesting(undefined);
   delete process.env.DATA_API_URL;
   delete process.env.USGS_MCP_URL;
@@ -466,5 +494,254 @@ describe("handleRegistrationStream", () => {
     const result = await handleRegistrationStream(event, NOW);
     expect(result.batchItemFailures).toEqual([]);
     expect(subscribeCalls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// deregisterCustomer
+// ---------------------------------------------------------------------------
+
+describe("deregisterCustomer", () => {
+  const CALLBACK = `${WEBHOOK_URL}/webhook`;
+  const USGS_SUB = "sub_usgs000000000001";
+  const SCHED_SUB = "sub_sched00000000001";
+
+  /** Records shaped like the Data API returns them for a registered customer. */
+  function activeRecords(): ExistingSubscription[] {
+    return [
+      {
+        subscriptionId: USGS_SUB,
+        eventName: "earthquake.detected",
+        status: "active",
+        callbackUrl: CALLBACK,
+        // maxDepthKm is absent: it must not appear in the reproduced key.
+        filterParams: { minMagnitude: 4.5, region: "pacific" },
+      },
+      {
+        subscriptionId: SCHED_SUB,
+        eventName: "briefing.trigger",
+        status: "active",
+        callbackUrl: CALLBACK,
+        schedule: 4,
+      },
+    ];
+  }
+
+  it("unsubscribes each active subscription with its exact key and marks it expired", async () => {
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve(activeRecords()));
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(true);
+    // The server keys a subscription on (principal, delivery.url, name,
+    // params), so each call must reproduce what events/subscribe sent.
+    expect(unsubscribeCalls).toEqual([
+      {
+        serverUrl: USGS_MCP_URL,
+        params: {
+          event: "earthquake.detected",
+          deliveryUrl: CALLBACK,
+          inputSchema: { minMagnitude: 4.5, region: "pacific" },
+          customerId: CUSTOMER_ID,
+        },
+      },
+      {
+        serverUrl: SCHEDULER_MCP_URL,
+        params: {
+          event: "briefing.trigger",
+          deliveryUrl: CALLBACK,
+          inputSchema: { intervalHours: 4 },
+          customerId: CUSTOMER_ID,
+        },
+      },
+    ]);
+    expect(statusUpdates).toEqual([
+      { subscriptionId: USGS_SUB, status: "expired" },
+      { subscriptionId: SCHED_SUB, status: "expired" },
+    ]);
+  });
+
+  it("reproduces the same key registration subscribed with", async () => {
+    // Register, then deregister from the records registration stored. If the
+    // two paths disagree on the params, unsubscribe misses the subscription
+    // and it keeps delivering until TTL — the bug this guards against.
+    const config = makeConfig();
+    await registerCustomer(config, NOW);
+    const stored: ExistingSubscription[] = storeCalls.map((c) => ({
+      subscriptionId: c.body.subscriptionId,
+      eventName: c.body.eventName,
+      status: c.body.status,
+      callbackUrl: c.body.callbackUrl,
+      filterParams: c.body.filterParams,
+      schedule: c.body.schedule,
+    }));
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve(stored));
+
+    await deregisterCustomer(config.customerId);
+
+    expect(unsubscribeCalls).toHaveLength(2);
+    for (const call of unsubscribeCalls) {
+      const subscribed = subscribeCalls.find((c) => c.params.event === call.params.event);
+      expect(subscribed).toBeDefined();
+      expect(call.serverUrl).toBe(subscribed?.serverUrl);
+      expect(call.params.deliveryUrl).toBe(subscribed?.params.delivery.url);
+      expect(call.params.inputSchema).toEqual(subscribed?.params.inputSchema);
+      expect(call.params.customerId).toBe(subscribed?.params.customerId);
+    }
+  });
+
+  it("ignores records that are not active", async () => {
+    const records = activeRecords().map((r) => ({ ...r, status: "expired" }));
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve(records));
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(true);
+    expect(unsubscribeCalls).toHaveLength(0);
+    expect(statusUpdates).toHaveLength(0);
+  });
+
+  it("treats a subscription the server no longer has as success", async () => {
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve(activeRecords()));
+    setMcpUnsubscriberForTesting(() => Promise.resolve("not-found"));
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(true);
+    expect(result.outcomes.map((o) => o.status)).toEqual(["already-gone", "already-gone"]);
+    // Still marked expired, so the record reflects reality.
+    expect(statusUpdates).toHaveLength(2);
+  });
+
+  it("skips a record that lacks the params to rebuild its key", async () => {
+    const [usgs, sched] = activeRecords();
+    const { schedule: _schedule, ...schedWithoutSchedule } = sched;
+    setExistingSubscriptionsLoaderForTesting(() =>
+      Promise.resolve([usgs, schedWithoutSchedule]),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(true);
+    expect(result.outcomes.map((o) => o.status)).toEqual(["unsubscribed", "skipped"]);
+    expect(unsubscribeCalls).toHaveLength(1);
+    // Benign (TTL still cleans it up), so it must not trip the log-error alarm.
+    expect(warn).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      expect.stringContaining("Cannot reproduce subscription key"),
+      expect.anything(),
+    );
+    warn.mockRestore();
+    info.mockRestore();
+  });
+
+  it("retries a transient unsubscribe failure without logging a warning", async () => {
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve([activeRecords()[1]]));
+    let attempts = 0;
+    setMcpUnsubscriberForTesting(() => {
+      attempts += 1;
+      return attempts === 1
+        ? Promise.reject(new Error("server unavailable"))
+        : Promise.resolve("unsubscribed");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(true);
+    expect(attempts).toBe(2);
+    // A recovered retry must not trip the log-error alarm (WARN/ERROR).
+    expect(warn).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(
+      expect.stringContaining("failed; retrying"),
+      expect.objectContaining({ attempt: 1 }),
+    );
+    warn.mockRestore();
+    info.mockRestore();
+  });
+
+  it("reports failure when unsubscribe keeps failing", async () => {
+    setExistingSubscriptionsLoaderForTesting(() => Promise.resolve(activeRecords()));
+    setMcpUnsubscriberForTesting(() => Promise.reject(new Error("server unavailable")));
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await deregisterCustomer(CUSTOMER_ID);
+
+    expect(result.success).toBe(false);
+    expect(result.outcomes.map((o) => o.status)).toEqual(["failed", "failed"]);
+    // Not marked expired: the subscription is still live on the server.
+    expect(statusUpdates).toHaveLength(0);
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+  });
+});
+
+describe("handleRegistrationStream deregistration", () => {
+  function removeEvent(config: CustomerConfig): DynamoDBStreamEvent {
+    return {
+      Records: [
+        {
+          eventName: "REMOVE",
+          dynamodb: { SequenceNumber: "seq-9", OldImage: marshall(config) as never },
+        },
+      ],
+    };
+  }
+
+  it("unsubscribes a removed customer and reports no failures", async () => {
+    setExistingSubscriptionsLoaderForTesting(() =>
+      Promise.resolve([
+        {
+          subscriptionId: "sub_sched00000000001",
+          eventName: "briefing.trigger",
+          status: "active",
+          callbackUrl: `${WEBHOOK_URL}/webhook`,
+          schedule: 24,
+        },
+      ]),
+    );
+
+    const result = await handleRegistrationStream(removeEvent(makeConfig()), NOW);
+
+    expect(result.batchItemFailures).toEqual([]);
+    expect(unsubscribeCalls).toHaveLength(1);
+  });
+
+  it("redrives the record when a subscription could not be torn down", async () => {
+    setExistingSubscriptionsLoaderForTesting(() =>
+      Promise.resolve([
+        {
+          subscriptionId: "sub_sched00000000001",
+          eventName: "briefing.trigger",
+          status: "active",
+          schedule: 24,
+        },
+      ]),
+    );
+    setMcpUnsubscriberForTesting(() => Promise.reject(new Error("server unavailable")));
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await handleRegistrationStream(removeEvent(makeConfig()), NOW);
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "seq-9" }]);
+    error.mockRestore();
+  });
+
+  it("redrives the record when the customer's subscriptions cannot be listed", async () => {
+    // Proceeding with an empty list would silently leave every subscription
+    // delivering, so a read failure must not be swallowed here.
+    setExistingSubscriptionsLoaderForTesting(() =>
+      Promise.reject(new Error("Data API GET subscriptions returned 503")),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const result = await handleRegistrationStream(removeEvent(makeConfig()), NOW);
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "seq-9" }]);
+    expect(unsubscribeCalls).toHaveLength(0);
+    error.mockRestore();
   });
 });

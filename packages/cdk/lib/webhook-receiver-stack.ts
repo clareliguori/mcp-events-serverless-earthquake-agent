@@ -87,14 +87,17 @@ export class WebhookReceiverStack extends cdk.Stack {
     // concurrently, race for the lock, and the loser fails its receive.
     //
     // A FIFO queue's dead-letter queue must also be FIFO. Failed events move to
-    // the DLQ after maxReceiveCount delivery attempts (Requirement 15.2: up to
-    // 3 attempts).
+    // the DLQ after maxReceiveCount delivery attempts. Six deliveries, 300s
+    // apart, ride out about 30 minutes of failure. Three (Requirement 15.2) was
+    // not enough: Bedrock outages on 2026-10-19 lasted 10-15 minutes with every
+    // call failing, and each one dead-lettered an event even though a later
+    // delivery would have succeeded.
     //
     // NOTE (FIFO ordering tradeoff): while a message is being retried it blocks
     // its own message group, so a repeatedly-failing event delays that one
     // customer's later events until it dead-letters. That is the intended
     // behaviour for an ordered accumulator, and it is bounded by
-    // maxReceiveCount x visibilityTimeout.
+    // maxReceiveCount x visibilityTimeout (30 minutes).
     const deadLetterQueue = new sqs.Queue(this, "EventDeadLetterQueue", {
       // Explicit name: a FIFO queue name must end in `.fifo`, so name both
       // queues deterministically rather than relying on generated names.
@@ -118,7 +121,7 @@ export class WebhookReceiverStack extends cdk.Stack {
       retentionPeriod: cdk.Duration.days(4),
       deadLetterQueue: {
         queue: deadLetterQueue,
-        maxReceiveCount: 3,
+        maxReceiveCount: 6,
       },
     });
 

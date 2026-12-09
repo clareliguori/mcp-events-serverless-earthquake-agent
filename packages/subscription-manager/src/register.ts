@@ -66,6 +66,7 @@ import {
 } from "@aws/run-mcp-servers-with-aws-lambda";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { EmptyResultSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { unmarshall } from "@aws-sdk/util-dynamodb";
 import type { AttributeValue } from "@aws-sdk/client-dynamodb";
 import type {
@@ -297,10 +298,17 @@ export function setSubscriptionStoreForTesting(
   subscriptionStore = override ?? defaultSubscriptionStore;
 }
 
-/** A customer's existing subscription as far as idempotency cares. */
+/** A customer's existing subscription record, as the Data API returns it. */
 export interface ExistingSubscription {
   eventName: string;
   status?: string;
+  /** Present on real records; used to mark the record expired on deregister. */
+  subscriptionId?: string;
+  callbackUrl?: string;
+  /** USGS filter params the record was created with. */
+  filterParams?: CustomerConfig["subscriptionParams"];
+  /** Scheduler interval (hours) the record was created with. */
+  schedule?: number;
 }
 
 /**
@@ -315,9 +323,10 @@ export type ExistingSubscriptionsLoader = (
 
 /**
  * Default loader: SigV4-signed `GET /customers/{customerId}/subscriptions`.
- * Returns the customer's subscription records (only the fields the idempotency
- * check needs are typed). A non-2xx response yields an empty list so a read
- * failure never blocks creation.
+ * Returns the customer's subscription records. Throws on a non-2xx response so
+ * callers can choose: registration's idempotency check catches it and proceeds
+ * as if none existed, while deregistration lets it propagate so the stream
+ * record is redriven rather than silently unsubscribing nothing.
  */
 const defaultExistingSubscriptionsLoader: ExistingSubscriptionsLoader = async (
   customerId,
@@ -328,7 +337,9 @@ const defaultExistingSubscriptionsLoader: ExistingSubscriptionsLoader = async (
     headers: { accept: "application/json" },
   });
   if (response.status < 200 || response.status >= 300) {
-    return [];
+    throw new Error(
+      `Data API GET subscriptions for ${customerId} returned ${response.status}`,
+    );
   }
   const parsed = JSON.parse(await response.text()) as {
     subscriptions?: ExistingSubscription[];
@@ -347,6 +358,126 @@ export function setExistingSubscriptionsLoaderForTesting(
   override: ExistingSubscriptionsLoader | undefined,
 ): void {
   existingSubscriptionsLoader = override ?? defaultExistingSubscriptionsLoader;
+}
+
+// ---------------------------------------------------------------------------
+// Deregistration seams (MCP events/unsubscribe + Data API status update)
+// ---------------------------------------------------------------------------
+
+/** What `events/unsubscribe` needs to reproduce a subscription's key. */
+export interface McpUnsubscribeParams {
+  event: WebhookSubscription["eventName"];
+  /** The webhook URL the subscription delivers to. */
+  deliveryUrl: string;
+  /** The exact `inputSchema` the subscription was created with. */
+  inputSchema: SubscribeInputSchema;
+  customerId: string;
+}
+
+/**
+ * Calls an MCP server's `events/unsubscribe`. Resolves `"not-found"` when the
+ * server has no matching subscription (already gone, or never created), which
+ * deregistration treats as success. Tests override it via
+ * {@link setMcpUnsubscriberForTesting}.
+ */
+export type McpUnsubscriber = (
+  serverUrl: string,
+  params: McpUnsubscribeParams,
+) => Promise<"unsubscribed" | "not-found">;
+
+/** JSON-RPC error code the SDK returns when no subscription matches the key. */
+const SUBSCRIPTION_NOT_FOUND_CODE = -32016;
+
+/**
+ * Default unsubscriber: SigV4-signed `events/unsubscribe`. The server resolves
+ * the subscription from `(principal, delivery.url, name, params)` — the same
+ * key `events/subscribe` derived — so the wire params must match what was
+ * subscribed, including the `customerId` extension.
+ */
+const defaultMcpUnsubscriber: McpUnsubscriber = async (serverUrl, params) => {
+  const client = new Client(
+    { name: "subscription-manager", version: "1.0.0" },
+    { capabilities: {} },
+  );
+  const transport = new StreamableHTTPClientWithSigV4Transport(
+    new URL(serverUrl),
+    { service: "execute-api", region: signingRegion() },
+  );
+
+  await client.connect(transport);
+  try {
+    await client.request(
+      {
+        method: "events/unsubscribe",
+        params: {
+          name: params.event,
+          delivery: { url: params.deliveryUrl },
+          params: { ...params.inputSchema, customerId: params.customerId },
+        },
+      },
+      EmptyResultSchema,
+    );
+    return "unsubscribed";
+  } catch (error) {
+    if (error instanceof McpError && error.code === SUBSCRIPTION_NOT_FOUND_CODE) {
+      return "not-found";
+    }
+    throw error;
+  } finally {
+    await client.close();
+  }
+};
+
+let mcpUnsubscriber: McpUnsubscriber = defaultMcpUnsubscriber;
+
+/**
+ * Override the {@link McpUnsubscriber}. Test seam only — production code never
+ * calls this. Pass `undefined` to reset to the default SigV4 implementation.
+ */
+export function setMcpUnsubscriberForTesting(
+  override: McpUnsubscriber | undefined,
+): void {
+  mcpUnsubscriber = override ?? defaultMcpUnsubscriber;
+}
+
+/**
+ * Sets a subscription record's `status` via the Data API
+ * (`PUT /subscriptions/{subscriptionId}`). Tests override it via
+ * {@link setSubscriptionStatusUpdaterForTesting}.
+ */
+export type SubscriptionStatusUpdater = (
+  subscriptionId: string,
+  status: WebhookSubscription["status"],
+) => Promise<DataApiResult>;
+
+/** Default updater: SigV4-signed `PUT /subscriptions/{subscriptionId}`. */
+const defaultSubscriptionStatusUpdater: SubscriptionStatusUpdater = async (
+  subscriptionId,
+  status,
+) => {
+  const target = `${dataApiUrl()}/subscriptions/${encodeURIComponent(subscriptionId)}`;
+  const response = await getSigV4Fetch()(target, {
+    method: "PUT",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+    },
+    body: JSON.stringify({ status }),
+  });
+  return { statusCode: response.status, body: await response.text() };
+};
+
+let subscriptionStatusUpdater: SubscriptionStatusUpdater =
+  defaultSubscriptionStatusUpdater;
+
+/**
+ * Override the {@link SubscriptionStatusUpdater}. Test seam only — production
+ * code never calls this. Pass `undefined` to reset to the default.
+ */
+export function setSubscriptionStatusUpdaterForTesting(
+  override: SubscriptionStatusUpdater | undefined,
+): void {
+  subscriptionStatusUpdater = override ?? defaultSubscriptionStatusUpdater;
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +511,10 @@ export function setSleepForTesting(override: Sleep | undefined): void {
  * Run `op` with bounded exponential backoff, retrying on any thrown error up to
  * {@link REGISTER_RETRY_DELAYS_MS}`.length` times. Rethrows the last error when
  * every attempt fails.
+ *
+ * Retries log at INFO: a retry that then succeeds is not a problem and must not
+ * trip the log-error alarm (which matches WARN and ERROR). Callers log the
+ * final failure at ERROR when every attempt is exhausted.
  */
 async function withRetry<T>(op: () => Promise<T>, label: string): Promise<T> {
   let lastError: unknown;
@@ -393,7 +528,7 @@ async function withRetry<T>(op: () => Promise<T>, label: string): Promise<T> {
     } catch (error) {
       lastError = error;
       if (attempt < REGISTER_RETRY_DELAYS_MS.length) {
-        console.warn(`${label} failed; retrying`, {
+        console.info(`${label} failed; retrying`, {
           attempt: attempt + 1,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -425,23 +560,12 @@ interface SubscriptionTarget {
  * params; the Scheduler target carries the customer's cron schedule.
  */
 function buildTargets(config: CustomerConfig): SubscriptionTarget[] {
-  const filterInput: SubscribeInputSchema = {};
-  if (config.subscriptionParams.minMagnitude !== undefined) {
-    filterInput.minMagnitude = config.subscriptionParams.minMagnitude;
-  }
-  if (config.subscriptionParams.region !== undefined) {
-    filterInput.region = config.subscriptionParams.region;
-  }
-  if (config.subscriptionParams.maxDepthKm !== undefined) {
-    filterInput.maxDepthKm = config.subscriptionParams.maxDepthKm;
-  }
-
   return [
     {
       server: "usgs",
       serverUrl: usgsMcpUrl(),
       eventName: EVENT_NAME_EARTHQUAKE_DETECTED,
-      inputSchema: filterInput,
+      inputSchema: filterInputFrom(config.subscriptionParams),
       record: { filterParams: config.subscriptionParams },
     },
     {
@@ -452,6 +576,27 @@ function buildTargets(config: CustomerConfig): SubscriptionTarget[] {
       record: { schedule: config.briefingSchedule },
     },
   ];
+}
+
+/**
+ * The USGS `inputSchema` for a set of filter params. Undefined dimensions are
+ * dropped, matching what was sent on `events/subscribe` — the server keys a
+ * subscription on the exact params, so unsubscribe must reproduce them.
+ */
+function filterInputFrom(
+  params: CustomerConfig["subscriptionParams"] | undefined,
+): SubscribeInputSchema {
+  const filterInput: SubscribeInputSchema = {};
+  if (params?.minMagnitude !== undefined) {
+    filterInput.minMagnitude = params.minMagnitude;
+  }
+  if (params?.region !== undefined) {
+    filterInput.region = params.region;
+  }
+  if (params?.maxDepthKm !== undefined) {
+    filterInput.maxDepthKm = params.maxDepthKm;
+  }
+  return filterInput;
 }
 
 // ---------------------------------------------------------------------------
@@ -696,13 +841,177 @@ export function parseStreamRecord(record: DynamoDBRecord): StreamAction {
  * record.
  */
 
+/** Outcome of tearing down one subscription during deregistration. */
+export interface DeregistrationOutcome {
+  eventName: WebhookSubscription["eventName"];
+  subscriptionId?: string;
+  /**
+   * `unsubscribed`   — removed from the MCP server and marked expired.
+   * `already-gone`   — the server had no matching subscription; marked expired.
+   * `skipped`        — not active, or the record lacks the params needed to
+   *                    reproduce the server's subscription key.
+   * `failed`         — unsubscribe or status update failed after all retries.
+   */
+  status: "unsubscribed" | "already-gone" | "skipped" | "failed";
+  error?: string;
+}
+
+/** The result of deregistering one customer from both MCP servers. */
+export interface DeregistrationResult {
+  customerId: string;
+  outcomes: DeregistrationOutcome[];
+  /** True when no subscription failed to tear down. */
+  success: boolean;
+}
+
 /**
- * Deregister a customer — log the deregistration. The customer's MCP server
- * subscriptions will TTL-expire naturally since the refresh loop (which loads
- * active customers from the Data API) will no longer include this customer.
+ * Reproduce the `events/unsubscribe` params for a stored subscription record,
+ * or `undefined` when the record does not carry enough to rebuild the server's
+ * key. The MCP server identifies a subscription by
+ * `(principal, delivery.url, name, params)`, so the params must match what was
+ * subscribed exactly.
  */
-async function deregisterCustomer(customerId: string): Promise<void> {
-  console.log("Customer deregistered; subscriptions will TTL-expire", { customerId });
+function unsubscribeTargetFor(
+  customerId: string,
+  record: ExistingSubscription,
+): { serverUrl: string; params: McpUnsubscribeParams } | undefined {
+  const deliveryUrl = record.callbackUrl ?? webhookCallbackUrl();
+  if (record.eventName === EVENT_NAME_EARTHQUAKE_DETECTED) {
+    return {
+      serverUrl: usgsMcpUrl(),
+      params: {
+        event: EVENT_NAME_EARTHQUAKE_DETECTED,
+        deliveryUrl,
+        inputSchema: filterInputFrom(record.filterParams),
+        customerId,
+      },
+    };
+  }
+  if (record.eventName === EVENT_NAME_BRIEFING_TRIGGER) {
+    if (typeof record.schedule !== "number") {
+      return undefined;
+    }
+    return {
+      serverUrl: schedulerMcpUrl(),
+      params: {
+        event: EVENT_NAME_BRIEFING_TRIGGER,
+        deliveryUrl,
+        inputSchema: { intervalHours: record.schedule },
+        customerId,
+      },
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Tear down one active subscription: `events/unsubscribe` on its MCP server,
+ * then mark the Data API record `expired`. Each step is retried; a server that
+ * no longer has the subscription counts as success, so a redriven stream
+ * record re-runs safely.
+ */
+async function deregisterSubscription(
+  customerId: string,
+  record: ExistingSubscription,
+): Promise<DeregistrationOutcome> {
+  const eventName = record.eventName as WebhookSubscription["eventName"];
+  const target = unsubscribeTargetFor(customerId, record);
+  if (target === undefined) {
+    // Not alarm-worthy, so INFO: a record without the params needed to rebuild
+    // the server's key either never had a server-side subscription (records the
+    // integration tests write directly) or falls back to the pre-existing
+    // behavior of lapsing within the 2h TTL. Any delivery in that window is
+    // dropped by the agent because the customer has no config.
+    console.info("Cannot reproduce subscription key; leaving it to TTL-expire", {
+      customerId,
+      subscriptionId: record.subscriptionId,
+      eventName: record.eventName,
+    });
+    return { eventName, subscriptionId: record.subscriptionId, status: "skipped" };
+  }
+
+  try {
+    const result = await withRetry(
+      () => mcpUnsubscriber(target.serverUrl, target.params),
+      `events/unsubscribe ${eventName}`,
+    );
+
+    if (record.subscriptionId !== undefined) {
+      const subscriptionId = record.subscriptionId;
+      await withRetry(async () => {
+        const updated = await subscriptionStatusUpdater(subscriptionId, "expired");
+        // 404: the record is already gone, which is the state we want.
+        if (
+          updated.statusCode !== 404 &&
+          (updated.statusCode < 200 || updated.statusCode >= 300)
+        ) {
+          throw new Error(
+            `Data API subscription status update returned ${updated.statusCode}`,
+          );
+        }
+      }, `mark ${eventName} subscription expired`);
+    }
+
+    return {
+      eventName,
+      subscriptionId: record.subscriptionId,
+      status: result === "unsubscribed" ? "unsubscribed" : "already-gone",
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("Subscription deregistration failed", {
+      customerId,
+      subscriptionId: record.subscriptionId,
+      eventName,
+      error: message,
+    });
+    return {
+      eventName,
+      subscriptionId: record.subscriptionId,
+      status: "failed",
+      error: message,
+    };
+  }
+}
+
+/**
+ * Deregister a customer whose config was deleted or deactivated: unsubscribe
+ * every active subscription from its MCP server and mark the Data API records
+ * expired.
+ *
+ * Without this, the servers keep delivering to the subscriptions until their
+ * TTL lapses (up to 2 hours) — briefing triggers every scheduler tick and every
+ * matching earthquake, for a customer that no longer exists. Marking the
+ * records expired also means a later reactivation re-subscribes, because
+ * {@link registerCustomer} only skips events that still have an *active* record.
+ *
+ * Unlike registration's idempotency check, a failure to list the customer's
+ * subscriptions is NOT swallowed here: proceeding with an empty list would
+ * silently leave every subscription delivering. It throws, so the stream record
+ * is redriven.
+ */
+export async function deregisterCustomer(
+  customerId: string,
+): Promise<DeregistrationResult> {
+  const records = await existingSubscriptionsLoader(customerId);
+  const active = records.filter(
+    (r) => r.status === undefined || r.status === "active",
+  );
+
+  const outcomes: DeregistrationOutcome[] = [];
+  for (const record of active) {
+    outcomes.push(await deregisterSubscription(customerId, record));
+  }
+
+  const success = outcomes.every((o) => o.status !== "failed");
+  console.log("Customer deregistered", {
+    customerId,
+    unsubscribed: outcomes.filter((o) => o.status === "unsubscribed").length,
+    alreadyGone: outcomes.filter((o) => o.status === "already-gone").length,
+    skipped: outcomes.filter((o) => o.status === "skipped").length,
+    failed: outcomes.filter((o) => o.status === "failed").length,
+  });
+  return { customerId, outcomes, success };
 }
 
 export async function handleRegistrationStream(
@@ -725,8 +1034,11 @@ export async function handleRegistrationStream(
           batchItemFailures.push({ itemIdentifier: sequenceNumber });
         }
       } else {
-        // deregister — delete subscriptions for this customer
-        await deregisterCustomer(streamAction.customerId);
+        // deregister — unsubscribe from both MCP servers
+        const result = await deregisterCustomer(streamAction.customerId);
+        if (!result.success && sequenceNumber) {
+          batchItemFailures.push({ itemIdentifier: sequenceNumber });
+        }
       }
     } catch (error) {
       const customerId = streamAction.action === "register"

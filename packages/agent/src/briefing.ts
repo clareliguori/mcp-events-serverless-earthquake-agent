@@ -477,11 +477,33 @@ export async function processBriefingEvent(
   // Inject the trigger message and invoke the LLM with the full conversation
   // history. The LLM synthesizes everything in context and calls save_report
   // (Requirements 4.5, 11.1, 11.4).
-  await withTimeout(
-    agent.invoke(BRIEFING_TRIGGER_MESSAGE),
-    90_000,
-    `Bedrock briefing invoke timed out for customer ${customerId}`,
-  );
+  //
+  // The report is durable the moment save_report succeeds, but the agent loop
+  // keeps going: it makes one more model call for a final reply we never use.
+  // If that trailing call fails (a Bedrock 5xx) or the guard times out, the
+  // briefing is still complete. Treating it as a failure meant the session was
+  // never cleared or stamped, so the SQS retry wrote a duplicate report and the
+  // next briefing re-counted the same earthquakes. So once a report is saved, a
+  // later invoke failure is logged at INFO and the briefing is finalized.
+  try {
+    await withTimeout(
+      agent.invoke(BRIEFING_TRIGGER_MESSAGE),
+      90_000,
+      `Bedrock briefing invoke timed out for customer ${customerId}`,
+    );
+  } catch (error) {
+    if (outcome.reportId === undefined) {
+      throw error;
+    }
+    // Stop the abandoned loop at its next checkpoint so it does not keep
+    // calling Bedrock or append to the conversation we are about to clear.
+    agent.cancel();
+    console.info("Briefing report saved; ignoring failure after save_report", {
+      customerId,
+      reportId: outcome.reportId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 
   // The tool callback cannot abort the agent loop, so a missing report id here
   // means either the Data API write failed or the model never called the tool.
