@@ -64,6 +64,8 @@ export class SchedulerServerStack extends cdk.Stack {
       scheduleDescription:
         "Triggers MCP Server 2 to check which customers are due for a briefing every 1 minute",
       exportPrefix: "SchedulerMcp",
+      // The manual trigger route hands its emit to an async self-invocation.
+      allowSelfInvoke: true,
       aliasRecordComment:
         "Alias to the MCP Server 2 custom domain (scheduler-mcp.earthquake-agent.*)",
     });

@@ -69,7 +69,9 @@ They are built from the draft SEP-3415 Events support in
 [`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
 on Clare's fork) that adds what a serverless host needs: `EventsExtension.settled()`, which resolves once every
 webhook delivery started so far has been acknowledged or abandoned, and the
-`webhookRetryDelaysMs` option, so retries fit inside one Lambda invocation. A
+`webhookRetryDelaysMs` option for hosts whose invocations can't wait out the
+default schedule. (This app keeps the default schedule and a 10-minute Lambda
+timeout instead.) A
 root `overrides` entry makes the server and client tarballs use the vendored
 core. To regenerate the tarballs:
 

@@ -83,9 +83,14 @@ const usgs = createUsgsServer({
   store: new InMemoryAppSubscriptionStore(),
   recorder: new DeliveryRecorder(toReceiver),
 });
+/** Async self-invocations the scheduler's manual-trigger route queued. */
+const queuedInvocations: unknown[] = [];
 const scheduler = createSchedulerServer({
   store: new InMemoryAppSubscriptionStore(),
   recorder: new DeliveryRecorder(toReceiver),
+  invokeAsync: async (payload) => {
+    queuedInvocations.push(payload);
+  },
 });
 
 /** The client's fetch: an API Gateway proxy event for the server the URL names. */
@@ -312,12 +317,26 @@ describe("SEP-3415 over the real handlers", () => {
     expect(enqueued().map((m) => m.group)).toEqual([CUSTOMER_ID]);
     expect(mine.result.id).toMatch(/^sub_/);
 
-    // A manual trigger reaches only the named customer.
+    // The manual-trigger route answers 202 and queues an async invocation...
     sqsMock.resetHistory();
-    const manual = await scheduler.triggerBriefingForCustomer(OTHER_CUSTOMER_ID, "test");
-    expect(manual.delivered).toBe(true);
-    expect(enqueued().map((m) => [m.group, (m.body.data as { triggerType: string }).triggerType])).toEqual([
-      [OTHER_CUSTOMER_ID, "manual"],
+    const route = (await scheduler.handler({
+      httpMethod: "POST",
+      path: `/trigger-briefing/${OTHER_CUSTOMER_ID}`,
+      pathParameters: { customerId: OTHER_CUSTOMER_ID },
+      headers: {},
+      body: JSON.stringify({ reason: "test" }),
+    })) as APIGatewayProxyResult;
+    expect(route.statusCode).toBe(202);
+    const { eventId } = JSON.parse(route.body) as { eventId: string };
+    expect(enqueued()).toHaveLength(0);
+    expect(queuedInvocations).toEqual([
+      expect.objectContaining({ kind: "manual-briefing", customerId: OTHER_CUSTOMER_ID, eventId, reason: "test" }),
+    ]);
+
+    // ...which delivers the trigger to only the named customer.
+    await scheduler.handler(queuedInvocations[0]);
+    expect(enqueued().map((m) => [m.group, m.body.eventId, (m.body.data as { triggerType: string }).triggerType])).toEqual([
+      [OTHER_CUSTOMER_ID, eventId, "manual"],
     ]);
   });
 });

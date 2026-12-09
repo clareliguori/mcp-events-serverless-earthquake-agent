@@ -73,7 +73,7 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 | `webhook-id` unique per message, stable across retries | ✅ | The receiver uses it as the SQS FIFO deduplication id |
 | `EventOccurrence` body | ✅ | `eventId` is the USGS earthquake id (the upstream's stable id); `timestamp` is when the earthquake happened |
 | Receiver verifies signature and timestamp freshness | ✅ | 5-minute window |
-| Retries with backoff | ⚠️ | 3 attempts, 1 s and 2 s apart (`webhookRetryDelaysMs`), so a retry finishes inside the Lambda invocation. The SEP suggests 3 to 5 attempts over 10 to 15 minutes |
+| Retries with backoff | ✅ | The SDK's default: 5 attempts, waits of 5 s, 30 s, 2 min and 5 min (about 8 minutes with send timeouts). Scheduled invocations wait it out inside a 10-minute Lambda timeout; the manual trigger delivers from an async invocation for the same reason |
 | `410` / `413` non-retryable | ✅ | Handled by the SDK; the receiver does not send them |
 | Retryable `503` for an id the receiver does not know yet | ✅ | Covers the race between the server's first delivery and the Subscription Manager storing the subscribe result |
 | Acknowledge only after durable hand-off | ✅ | The receiver returns 200 only after the SQS send succeeds |
@@ -112,7 +112,7 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 | `transform`, `onSubscribe`, `onUnsubscribe` | ❌ | Not needed |
 | Pluggable `WebhookSubscriptionStore` | ✅ | `DynamoDBWebhookSubscriptionStore` in `mcp-server-core` |
 | Awaiting delivery before the invocation returns | ✅ | `settled()`, added to the vendored SDK |
-| Short retry delays | ✅ | `webhookRetryDelaysMs`, added to the vendored SDK |
+| Configurable retry delays | N/A | `webhookRetryDelaysMs` is in the vendored SDK, but this app keeps the default schedule |
 
 ## Client SDK usage
 

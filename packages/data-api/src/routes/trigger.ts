@@ -167,7 +167,8 @@ function tryParseJson(text: string): unknown {
  * Server 2 via an IAM-signed HTTP request (Requirements 2.4, 10.5).
  *
  * Returns 202 Accepted with MCP Server 2's response body (the
- * `{ eventId, delivered }` ManualTriggerEndpoint contract) on a 2xx downstream
+ * `{ eventId, queued }` body: the trigger is delivered from an async
+ * invocation, so success here means queued, not yet delivered) on a 2xx downstream
  * response. A non-2xx downstream response is mapped to 502 Bad Gateway so the
  * webapp can distinguish an upstream failure from a client error.
  */

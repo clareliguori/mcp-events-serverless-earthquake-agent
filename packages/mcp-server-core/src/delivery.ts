@@ -6,9 +6,17 @@
  * failure. It does that off the caller's path, though, and a Lambda instance is
  * frozen as soon as the handler returns. So every path that emits awaits
  * {@link settleDeliveries} before returning, which waits on the SDK's
- * `settled()` (bounded by a deadline), and the retry delays are kept short
- * ({@link WEBHOOK_RETRY_DELAYS_MS}) so a retried delivery still finishes inside
- * the invocation.
+ * `settled()`, bounded by a deadline.
+ *
+ * The SDK's default retry schedule is kept: five attempts with waits of 5 s,
+ * 30 s, 2 min and 5 min, each attempt bounded by the sender's 5 s timeout,
+ * about 8 minutes in all. It rides out receiver outages of several minutes,
+ * which is what SEP-3415 asks for ("3 to 5 attempts spread over no more than
+ * 10 to 15 minutes"). The scheduled paths wait for it
+ * ({@link SETTLE_DEADLINE_MS}, inside the MCP servers' 10-minute Lambda
+ * timeout). Request paths cannot, because API Gateway cuts responses at 29 s,
+ * so they either hand the emit to an async invocation (the scheduler's manual
+ * trigger) or, for test-only routes, wait {@link REQUEST_SETTLE_DEADLINE_MS}.
  *
  * The SDK reports only failures. {@link DeliveryRecorder} wraps the
  * `WebhookSender` to see every outcome, so the handlers can report what was
@@ -26,14 +34,19 @@ import { WEBHOOK_SUBSCRIPTION_ID_HEADER } from "@modelcontextprotocol/server/ext
 import { nodeWebhookSender } from "@modelcontextprotocol/server/ext/events/node";
 
 /**
- * Waits between the attempts of one webhook message: three attempts over
- * about 3 s, plus the sender's 5 s timeout per attempt, which fits the MCP
- * servers' 60 s Lambda timeout.
+ * The longest a scheduled path waits for deliveries to settle: past the
+ * default retry schedule (about 8 minutes) and inside the MCP servers'
+ * 10-minute Lambda timeout, which the CDK construct keeps in step.
  */
-export const WEBHOOK_RETRY_DELAYS_MS: readonly number[] = [1000, 2000];
+export const SETTLE_DEADLINE_MS = 9 * 60 * 1000;
 
-/** The longest a handler waits for deliveries to settle before returning anyway. */
-export const SETTLE_DEADLINE_MS = 40_000;
+/**
+ * The longest a request path behind API Gateway waits for deliveries to
+ * settle: under its 29 s integration timeout. Enough for a healthy receiver
+ * and the first retry; a delivery still retrying when it passes is abandoned
+ * once the instance is frozen.
+ */
+export const REQUEST_SETTLE_DEADLINE_MS = 25 * 1000;
 
 /** What became of the attempts to deliver one event to one subscription. */
 interface EventDeliveries {

@@ -5,6 +5,7 @@ import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
+import * as iam from "aws-cdk-lib/aws-iam";
 import * as kms from "aws-cdk-lib/aws-kms";
 import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -42,6 +43,12 @@ export interface McpServerConstructProps {
   scheduleDescription: string;
   /** Extra Lambda environment variables merged over the common set. */
   extraEnvironment?: Record<string, string>;
+  /**
+   * Let the handler invoke itself asynchronously, so a request path can hand
+   * its emit to an invocation that waits out the full webhook retry schedule
+   * instead of API Gateway's 29 s limit.
+   */
+  allowSelfInvoke?: boolean;
   /** Export-name prefix for CfnOutputs, e.g. "UsgsMcp" | "SchedulerMcp". */
   exportPrefix: string;
   /** Route53 alias record comment. */
@@ -172,7 +179,10 @@ export class McpServerConstruct extends Construct {
       ),
       handler: "handler",
       memorySize: 256,
-      timeout: cdk.Duration.seconds(60),
+      // Long enough to wait out the SDK's webhook retry schedule (about 8
+      // minutes) before the invocation returns; mcp-server-core's
+      // SETTLE_DEADLINE_MS (9 minutes) must stay below it.
+      timeout: cdk.Duration.minutes(10),
       depsLockFilePath: path.join(
         __dirname,
         "..",
@@ -194,6 +204,23 @@ export class McpServerConstruct extends Construct {
     subscriptionsTable.grantReadWriteData(handler);
     // Encrypt on subscribe, decrypt to sign deliveries.
     subscriptionSecretKey.grantEncryptDecrypt(handler);
+    if (props.allowSelfInvoke === true) {
+      // Scoped by name pattern rather than handler.functionArn: a grant on the
+      // function's own ARN in its own role is a circular dependency.
+      handler.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [
+            cdk.Stack.of(this).formatArn({
+              service: "lambda",
+              resource: "function",
+              resourceName: `${cdk.Stack.of(this).stackName}-McpServerHandler*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      );
+    }
 
     // --- EventBridge: poll/check on the configured rate ----------------------
     new events.Rule(this, "Schedule", {

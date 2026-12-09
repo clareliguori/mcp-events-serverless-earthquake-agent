@@ -10,8 +10,9 @@
  *
  * Dual-triggered:
  * 1. EventBridge (every 5 min): poll USGS, detect new earthquakes, `emit()`
- *    each one, and wait for the deliveries to settle before committing the
- *    dedup cursor and returning.
+ *    each one, commit the dedup cursor, then wait for the deliveries to settle
+ *    (the SDK's full retry schedule, about 8 minutes at worst) before
+ *    returning.
  * 2. API Gateway: the MCP protocol (via the SDK's HTTP handler), plus the
  *    `POST /emit-test-event` route the integration tests use.
  */
@@ -26,7 +27,7 @@ import type { AppSubscriptionStore } from "@mcp-events/mcp-server-core";
 import {
   DeliveryRecorder,
   DynamoDBWebhookSubscriptionStore,
-  WEBHOOK_RETRY_DELAYS_MS,
+  REQUEST_SETTLE_DEADLINE_MS,
   createMcpLambdaHandler,
   getFetchImpl,
   logEventsError,
@@ -86,7 +87,6 @@ export function createUsgsServer(
     webhookTtlMs: WEBHOOK_TTL_MS,
     webhookSender: recorder.sender,
     webhookStore: store,
-    webhookRetryDelaysMs: WEBHOOK_RETRY_DELAYS_MS,
     getPrincipal: principalOf,
     onerror: logEventsError,
   });
@@ -115,10 +115,8 @@ export function createUsgsServer(
       ),
   );
 
-  /** Emit each earthquake, wait for delivery, and count the outcomes. */
-  async function emitAll(
-    quakes: EarthquakeDetectedData[],
-  ): Promise<Omit<PollSummary, "newEarthquakes">> {
+  /** Hand each earthquake to the SDK, which delivers it in the background. */
+  async function emitAll(quakes: EarthquakeDetectedData[]): Promise<void> {
     for (const quake of quakes) {
       await earthquakes.emit({
         // The USGS id is the upstream's stable id (SEP-3415: use it as eventId).
@@ -127,7 +125,14 @@ export function createUsgsServer(
         data: quake,
       });
     }
-    await settleDeliveries(events);
+  }
+
+  /** Wait for the emitted earthquakes' deliveries to settle, and count the outcomes. */
+  async function settleAndCount(
+    quakes: EarthquakeDetectedData[],
+    deadlineMs?: number,
+  ): Promise<Omit<PollSummary, "newEarthquakes">> {
+    await settleDeliveries(events, deadlineMs);
     let deliveries = 0;
     let delivered = 0;
     for (const quake of quakes) {
@@ -151,17 +156,20 @@ export function createUsgsServer(
     const detection = await detectNewEarthquakes({
       fetchImpl: getFetchImpl(),
     });
-    const counts = await emitAll(detection.newEarthquakes);
-    console.log("Poll cycle", {
-      newEarthquakes: detection.newEarthquakes.length,
-      ...counts,
-    });
-    // An earthquake whose delivery failed is not polled again: the SDK already
-    // retried it, and the receiver deduplicates, so the cursor moves on.
+    await emitAll(detection.newEarthquakes);
+    // Commit the dedup cursor once the SDK holds the events, before waiting on
+    // delivery: retries can take about 8 minutes, and the next poll (5 minutes
+    // later, on another instance) would otherwise emit them again. Delivery is
+    // the SDK's job from here; an earthquake it abandons is not polled again.
     await commitCursor({
       previous: detection.cursor,
       newlySeenIds: detection.newEarthquakes.map((q) => q.earthquakeId),
       pollAt: now.toISOString(),
+    });
+    const counts = await settleAndCount(detection.newEarthquakes);
+    console.log("Poll cycle", {
+      newEarthquakes: detection.newEarthquakes.length,
+      ...counts,
     });
     return { newEarthquakes: detection.newEarthquakes.length, ...counts };
   }
@@ -182,7 +190,9 @@ export function createUsgsServer(
     if (!parsed.success) {
       return json(400, { error: "earthquake required" });
     }
-    const counts = await emitAll([parsed.data]);
+    // Test-only and synchronous, so it waits only as long as API Gateway allows.
+    await emitAll([parsed.data]);
+    const counts = await settleAndCount([parsed.data], REQUEST_SETTLE_DEADLINE_MS);
     return json(200, { delivered: counts.delivered > 0, count: counts.delivered });
   }
 

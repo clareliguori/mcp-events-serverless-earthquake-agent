@@ -314,7 +314,8 @@ it runs as part of `npm test`.
   branch of [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)
   plus one commit ([`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
   on the fork) adding `EventsExtension.settled()` and the
-  `webhookRetryDelaysMs` option. A root `overrides` entry pins every package to
+  `webhookRetryDelaysMs` option (not used here; the servers keep the default
+  schedule). A root `overrides` entry pins every package to
   the vendored core. Regenerate the tarballs as `DEVELOPMENT.md` (Install)
   describes, then run `npm install`. The Events APIs live on the `ext/events`
   subpaths (`@modelcontextprotocol/server/ext/events`, `.../client/ext/events`,
@@ -396,10 +397,17 @@ it runs as part of `npm test`.
   1. **Every path that emits awaits `settleDeliveries(events)`** before the
      invocation returns. `emit()` resolves before delivery; the SDK delivers
      and retries off the caller's path, and Lambda freezes the instance once
-     the handler returns. `settled()` and `webhookRetryDelaysMs` (1 s, 2 s) are
-     the vendored-SDK additions that make this work. Keep the retry total plus
-     the sender's 5 s timeout per attempt well inside the servers' 60 s
-     Lambda timeout.
+     the handler returns. `settled()` is the vendored-SDK addition that makes
+     this work. The servers keep the SDK's default retry schedule (5 attempts,
+     about 8 minutes with send timeouts), so the chain must stay ordered:
+     retry schedule < `SETTLE_DEADLINE_MS` (9 min) < Lambda timeout (10 min,
+     `mcp-server-construct.ts`). Request paths can't wait that long (API
+     Gateway cuts at 29 s): the scheduler's manual trigger answers 202 and
+     hands the emit to an async self-invocation (`kind: "manual-briefing"`),
+     and the test-only `emit-test-event` routes wait only
+     `REQUEST_SETTLE_DEADLINE_MS` (25 s). The USGS poll commits its dedup
+     cursor before waiting, because the next poll starts while a slow
+     delivery may still be retrying.
   2. **The webhook principal is the caller's IAM role ARN**, with the STS
      session name stripped (`iamPrincipalOf`), because the principal is part
      of every subscription's key. Changing how it is derived re-keys every

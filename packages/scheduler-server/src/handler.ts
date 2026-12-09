@@ -18,9 +18,16 @@
  * 2. API Gateway: the MCP protocol (via the SDK's HTTP handler), the manual
  *    trigger route (`POST /trigger-briefing/{customerId}`) and the
  *    `POST /emit-test-event` route the integration tests use.
+ * 3. Async self-invocation (`{ kind: "manual-briefing", ... }`): the manual
+ *    trigger route answers 202 at once and hands the emit to this path, which
+ *    can wait out the SDK's full retry schedule (about 8 minutes). API Gateway
+ *    would cut the request at 29 s, and a delivery still retrying when the
+ *    handler returns is lost once Lambda freezes the instance.
  */
 
 import { randomUUID } from "node:crypto";
+
+import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 
 import type { BriefingTriggerData } from "@mcp-events/shared";
 import {
@@ -32,7 +39,7 @@ import type { AppSubscriptionStore } from "@mcp-events/mcp-server-core";
 import {
   DeliveryRecorder,
   DynamoDBWebhookSubscriptionStore,
-  WEBHOOK_RETRY_DELAYS_MS,
+  REQUEST_SETTLE_DEADLINE_MS,
   createMcpLambdaHandler,
   logEventsError,
   principalOf,
@@ -69,6 +76,41 @@ export interface ManualTriggerResult {
   delivered: boolean;
 }
 
+/** The async self-invocation payload that carries a manual trigger. */
+export interface ManualBriefingInvocation {
+  kind: "manual-briefing";
+  eventId: string;
+  customerId: string;
+  scheduledTime: string;
+  reason?: string;
+}
+
+/** Starts an async invocation of this function with `payload`. */
+export type InvokeSelfAsync = (payload: ManualBriefingInvocation) => Promise<void>;
+
+/** Default {@link InvokeSelfAsync}: `InvocationType: Event` on this function's own name. */
+const invokeSelfAsync: InvokeSelfAsync = async (payload) => {
+  const functionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
+  if (!functionName) throw new Error("AWS_LAMBDA_FUNCTION_NAME is not set");
+  lambdaClient ??= new LambdaClient({});
+  await lambdaClient.send(
+    new InvokeCommand({
+      FunctionName: functionName,
+      InvocationType: "Event",
+      Payload: new TextEncoder().encode(JSON.stringify(payload)),
+    }),
+  );
+};
+let lambdaClient: LambdaClient | undefined;
+
+function isManualBriefingInvocation(event: unknown): event is ManualBriefingInvocation {
+  return (
+    typeof event === "object" &&
+    event !== null &&
+    (event as { kind?: unknown }).kind === "manual-briefing"
+  );
+}
+
 /** What one scheduler instance exposes: its Lambda entry point and the paths it runs. */
 export interface SchedulerServer {
   events: EventsExtension;
@@ -77,7 +119,7 @@ export interface SchedulerServer {
   triggerBriefingForCustomer(
     customerId: string,
     reason: string | undefined,
-    now?: Date,
+    options?: { now?: Date; eventId?: string; deadlineMs?: number },
   ): Promise<ManualTriggerResult>;
 }
 
@@ -86,8 +128,10 @@ export function createSchedulerServer(
   options: {
     store?: AppSubscriptionStore;
     recorder?: DeliveryRecorder;
+    invokeAsync?: InvokeSelfAsync;
   } = {},
 ): SchedulerServer {
+  const invokeAsync = options.invokeAsync ?? invokeSelfAsync;
   const store = options.store ?? new DynamoDBWebhookSubscriptionStore();
   const recorder = options.recorder ?? new DeliveryRecorder();
 
@@ -95,7 +139,6 @@ export function createSchedulerServer(
     webhookTtlMs: WEBHOOK_TTL_MS,
     webhookSender: recorder.sender,
     webhookStore: store,
-    webhookRetryDelaysMs: WEBHOOK_RETRY_DELAYS_MS,
     getPrincipal: principalOf,
     onerror: logEventsError,
   });
@@ -127,11 +170,12 @@ export function createSchedulerServer(
   /** Emit one trigger per entry, wait for delivery, and return who acknowledged each. */
   async function emitTriggers(
     triggersToSend: { eventId: string; data: BriefingTriggerData }[],
+    deadlineMs?: number,
   ): Promise<Map<string, ReadonlySet<string>>> {
     for (const { eventId, data } of triggersToSend) {
       await triggers.emit({ eventId, timestamp: data.scheduledTime, data });
     }
-    await settleDeliveries(events);
+    await settleDeliveries(events, deadlineMs);
     const acknowledged = new Map<string, ReadonlySet<string>>();
     for (const { eventId } of triggersToSend) {
       acknowledged.set(eventId, new Set(recorder.acknowledged(eventId)));
@@ -213,16 +257,19 @@ export function createSchedulerServer(
   async function triggerBriefingForCustomer(
     customerId: string,
     reason: string | undefined,
-    now: Date = new Date(),
+    {
+      now = new Date(),
+      eventId = randomUUID(),
+      deadlineMs,
+    }: { now?: Date; eventId?: string; deadlineMs?: number } = {},
   ): Promise<ManualTriggerResult> {
-    const eventId = randomUUID();
     const data: BriefingTriggerData = {
       triggerType: "manual",
       customerId,
       scheduledTime: now.toISOString(),
       ...(reason !== undefined ? { reason } : {}),
     };
-    const acknowledged = await emitTriggers([{ eventId, data }]);
+    const acknowledged = await emitTriggers([{ eventId, data }], deadlineMs);
     const delivered = (acknowledged.get(eventId)?.size ?? 0) > 0;
     if (!delivered) {
       console.warn("Manual trigger was not delivered to any subscription", {
@@ -253,8 +300,22 @@ export function createSchedulerServer(
     } catch {
       bodyJson = undefined;
     }
-    const result = await triggerBriefingForCustomer(parsed.data, extractReason(bodyJson));
-    return json(200, result);
+    // Answer at once and deliver from an async invocation, which can wait out
+    // the full retry schedule; see the module docblock.
+    const reason = extractReason(bodyJson);
+    const invocation: ManualBriefingInvocation = {
+      kind: "manual-briefing",
+      eventId: randomUUID(),
+      customerId: parsed.data,
+      scheduledTime: new Date().toISOString(),
+      ...(reason !== undefined ? { reason } : {}),
+    };
+    await invokeAsync(invocation);
+    console.log("Queued manual briefing trigger", {
+      customerId: invocation.customerId,
+      eventId: invocation.eventId,
+    });
+    return json(202, { eventId: invocation.eventId, queued: true });
   }
 
   async function handleEmitTest(
@@ -273,9 +334,11 @@ export function createSchedulerServer(
     if (!customerId.success) {
       return json(400, { error: "customerId required" });
     }
+    // Test-only and synchronous, so it waits only as long as API Gateway allows.
     const result = await triggerBriefingForCustomer(
       customerId.data,
       typeof body.reason === "string" ? body.reason : undefined,
+      { deadlineMs: REQUEST_SETTLE_DEADLINE_MS },
     );
     return json(200, { delivered: result.delivered, count: result.delivered ? 1 : 0 });
   }
@@ -298,6 +361,13 @@ export function createSchedulerServer(
       }
       // MCP protocol (events/list, events/subscribe, events/unsubscribe).
       return mcpHandler(event);
+    }
+    if (isManualBriefingInvocation(event)) {
+      await triggerBriefingForCustomer(event.customerId, event.reason, {
+        now: new Date(event.scheduledTime),
+        eventId: event.eventId,
+      });
+      return;
     }
     // EventBridge scheduled tick: run the schedule check.
     await runScheduleCheck();
