@@ -91,7 +91,7 @@ const subscriptionUpdateSchema = subscriptionCreateSchema
 let documentClient: DynamoDBDocumentClient | undefined;
 
 /** Return the shared {@link DynamoDBDocumentClient}, creating it on first use. */
-function getDocumentClient(): DynamoDBDocumentClient {
+export function getDocumentClient(): DynamoDBDocumentClient {
   if (!documentClient) {
     documentClient = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
       marshallOptions: { removeUndefinedValues: true },
@@ -114,7 +114,7 @@ export function setDocumentClientForTesting(
 let kmsClient: KMSClient | undefined;
 
 /** Return the shared {@link KMSClient}, creating it on first use. */
-function getKmsClient(): KMSClient {
+export function getKmsClient(): KMSClient {
   if (!kmsClient) {
     kmsClient = new KMSClient({});
   }
@@ -148,7 +148,7 @@ function byCustomerIndexName(): string {
 }
 
 /** Resolve the KMS key id/arn used to encrypt subscription secrets. */
-function secretKeyId(): string {
+export function secretKeyId(): string {
   const keyId = process.env.SUBSCRIPTION_SECRET_KEY_ID;
   if (!keyId) {
     throw new Error("SUBSCRIPTION_SECRET_KEY_ID is not set");

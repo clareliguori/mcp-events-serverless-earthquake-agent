@@ -34,12 +34,14 @@
  * discriminated {@link RouteOutcome} so the Lambda handler (task 9.10) can:
  * - `"routed"`        -> acquire the lock and process the event,
  * - `"dead-lettered"` -> treat the message as handled (delete from the queue),
+ * - `"control"`       -> an SEP-3415 `gap` or `terminated` envelope the Webhook
+ *                        Receiver forwarded; logged and treated as handled,
  * - thrown error      -> report a batch item failure (SQS retry).
  */
 
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import type { McpEventPayload } from "@mcp-events/shared";
-import { mcpEventPayloadSchema } from "@mcp-events/shared";
+import { mcpEventPayloadSchema, webhookControlBodySchema } from "@mcp-events/shared";
 import type { SQSRecord } from "aws-lambda";
 
 import { signedFetch } from "./sigv4.js";
@@ -81,7 +83,8 @@ export interface RoutedEvent {
  */
 export type RouteOutcome =
   | { status: "routed"; event: RoutedEvent }
-  | { status: "dead-lettered"; reason: string };
+  | { status: "dead-lettered"; reason: string }
+  | { status: "control"; type: "gap" | "terminated"; subscriptionId: string };
 
 // ---------------------------------------------------------------------------
 // Data API subscription lookup (IAM SigV4)
@@ -263,7 +266,40 @@ function parseEvent(record: SQSRecord): McpEventPayload {
   }
   // The schema is a discriminated union over `name`, so the parsed value is a
   // valid McpEventPayload.
-  return parsed.data as McpEventPayload;
+  return parsed.data;
+}
+
+/**
+ * Recognize an SEP-3415 `gap` or `terminated` control envelope, which the
+ * Webhook Receiver forwards on the event queue as the SEP requires. Neither
+ * needs action here: events this app missed are not replayed (the event types
+ * are emit-only), and the Subscription Manager's refresh re-creates a
+ * terminated subscription. So they are logged at INFO and acknowledged.
+ * Returns `undefined` for anything else.
+ */
+function parseControlEnvelope(record: SQSRecord): RouteOutcome | undefined {
+  let json: unknown;
+  try {
+    json = JSON.parse(record.body) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (typeof json !== "object" || json === null || !("type" in json)) {
+    return undefined;
+  }
+  const parsed = webhookControlBodySchema.safeParse(json);
+  if (!parsed.success || parsed.data.type === "verification") return undefined;
+  const subscriptionId =
+    record.messageAttributes?.[SUBSCRIPTION_ID_ATTRIBUTE]?.stringValue ?? "";
+  console.log("Webhook control envelope", {
+    messageId: record.messageId,
+    subscriptionId,
+    type: parsed.data.type,
+    ...(parsed.data.type === "terminated"
+      ? { code: parsed.data.error.code, message: parsed.data.error.message }
+      : {}),
+  });
+  return { status: "control", type: parsed.data.type, subscriptionId };
 }
 
 /**
@@ -393,6 +429,9 @@ export async function sendToDeadLetterQueue(
  *   caller lets the SQS message return to the queue and retry.
  */
 export async function routeRecord(record: SQSRecord): Promise<RouteOutcome> {
+  const control = parseControlEnvelope(record);
+  if (control !== undefined) return control;
+
   let parsed: ParsedRecord;
   try {
     parsed = parseRecord(record);

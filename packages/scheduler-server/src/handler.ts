@@ -1,96 +1,61 @@
 /**
- * MCP Server 2 (Message Scheduler) Lambda handler — fully migrated to the
- * SDK's McpServer for protocol handling (events/subscribe, list, unsubscribe)
- * with our DynamoDBWebhookSubscriptionStore. Webhook delivery during the
- * schedule-check uses the store directly + SDK webhook signing for Lambda-safe
- * awaitable delivery.
+ * MCP Server 2 (Message Scheduler) Lambda handler, built on the MCP SDK's
+ * Events extension (SEP-3415).
+ *
+ * `briefing.trigger` is an emit-only event type offered for webhook delivery
+ * only. The SDK serves `events/list`, `events/subscribe` (including the
+ * endpoint verification handshake) and `events/unsubscribe`, keeps webhook
+ * subscriptions in the DynamoDB store, and signs and delivers each emitted
+ * trigger. Each trigger is for one customer: `match` routes it to the
+ * subscriptions whose `customerId` argument names that customer.
  *
  * Dual-triggered:
- * 1. EventBridge (every 1 min) — schedule check: load subscriptions from the
- *    store, check interval elapsed, deliver `briefing.trigger` to due customers.
- * 2. API Gateway — MCP protocol (via SDK McpServer) + manual trigger REST route.
+ * 1. EventBridge: the schedule check. It reads the stored subscriptions, finds
+ *    the customers whose `intervalHours` has elapsed since their last
+ *    acknowledged delivery, emits one trigger per due customer, waits for the
+ *    deliveries to settle, and records `lastDeliveredAt` on each subscription
+ *    that acknowledged.
+ * 2. API Gateway: the MCP protocol (via the SDK's HTTP handler), the manual
+ *    trigger route (`POST /trigger-briefing/{customerId}`) and the
+ *    `POST /emit-test-event` route the integration tests use.
  */
 
 import { randomUUID } from "node:crypto";
 
 import type { BriefingTriggerData } from "@mcp-events/shared";
-import { EVENT_NAME_BRIEFING_TRIGGER, customerIdSchema } from "@mcp-events/shared";
-import { McpServer } from "@modelcontextprotocol/server";
-import * as z from "zod";
 import {
+  EVENT_NAME_BRIEFING_TRIGGER,
+  briefingTriggerDataSchema,
+  customerIdSchema,
+} from "@mcp-events/shared";
+import type { AppSubscriptionStore } from "@mcp-events/mcp-server-core";
+import {
+  DeliveryRecorder,
   DynamoDBWebhookSubscriptionStore,
+  WEBHOOK_RETRY_DELAYS_MS,
   createMcpLambdaHandler,
-  deliverWebhookToSubscription,
+  logEventsError,
+  principalOf,
+  settleDeliveries,
 } from "@mcp-events/mcp-server-core";
+import { McpServer } from "@modelcontextprotocol/server";
+import type { EmitOnlyEventHandle } from "@modelcontextprotocol/server/ext/events";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
+import * as z from "zod";
 
-// ---------------------------------------------------------------------------
-// Re-exports preserved for the existing test surface
-// ---------------------------------------------------------------------------
+/** How long a granted webhook subscription lives without a refresh. */
+export const WEBHOOK_TTL_MS = 2 * 60 * 60 * 1000;
 
-export {
-} from "@mcp-events/mcp-server-core";
-
-// ---------------------------------------------------------------------------
-// HTTP plumbing
-// ---------------------------------------------------------------------------
-
-const JSON_HEADERS = { "Content-Type": "application/json" } as const;
-
-// ---------------------------------------------------------------------------
-// MCP Server (SDK) — module-level instance with subscription store
-// ---------------------------------------------------------------------------
-
-const subscriptionStore = new DynamoDBWebhookSubscriptionStore();
-
-const server = new McpServer(
-  { name: "scheduler-briefing", version: "1.0.0" },
-  {
-    events: {
-      serverless: true,
-      webhook: {
-        ttlMs: 2 * 60 * 60 * 1000,
-        subscriptionStore,
-        getPrincipal: (ctx) => ctx.http?.authInfo?.clientId ?? ctx.sessionId ?? "lambda",
-      },
-    },
-  },
-);
-
-server.registerEvent("briefing.trigger", {
-  description:
-    "Emitted per customer schedule to trigger earthquake briefing generation",
-  inputSchema: z.object({
-    intervalHours: z.number().optional().describe("Briefing interval in hours"),
-    customerId: z.string().optional().describe("Customer ID for routing"),
-  }),
-  emitOnly: true,
+/**
+ * Subscription arguments for `briefing.trigger`: the briefing interval, and the
+ * customer the subscription delivers for (the single IAM principal, the
+ * Subscription Manager, subscribes on behalf of every customer).
+ */
+export const briefingArgumentsSchema = z.object({
+  intervalHours: z.number().int().min(1).optional().describe("Briefing interval in hours"),
+  customerId: z.string().optional().describe("Customer the subscription delivers for"),
 });
-
-const mcpHandler = createMcpLambdaHandler(server);
-
-// ---------------------------------------------------------------------------
-// Event type constant (preserved for tests)
-// ---------------------------------------------------------------------------
-
-export const BRIEFING_EVENT_TYPE = {
-  name: EVENT_NAME_BRIEFING_TRIGGER,
-  description:
-    "Emitted per customer schedule to trigger earthquake briefing generation",
-  inputSchema: {
-    type: "object",
-    properties: {
-      intervalHours: {
-        type: "number",
-        description: "Briefing interval in hours",
-      },
-    },
-  },
-} as const;
-
-// ---------------------------------------------------------------------------
-// Schedule check orchestration (EventBridge trigger)
-// ---------------------------------------------------------------------------
 
 export interface ScheduleCheckSummary {
   activeSubscriptions: number;
@@ -99,131 +64,252 @@ export interface ScheduleCheckSummary {
   failed: number;
 }
 
-export async function runScheduleCheck(
-  now: Date = new Date(),
-): Promise<ScheduleCheckSummary> {
-  const subscriptions = await subscriptionStore.listByEvent(EVENT_NAME_BRIEFING_TRIGGER);
-  const nowMs = now.getTime();
-  const active = subscriptions.filter((s) => s.expiresAt > nowMs);
-
-  console.log("Schedule check", {
-    totalSubscriptions: subscriptions.length,
-    activeSubscriptions: active.length,
-  });
-
-  let due = 0;
-  let delivered = 0;
-  let failed = 0;
-
-  for (const sub of active) {
-    const intervalHours = (sub.params as { intervalHours?: number }).intervalHours;
-    if (!intervalHours) continue;
-
-    // Check if enough time has passed since last delivery
-    const lastDeliveredAt = (sub.params as { lastDeliveredAt?: string }).lastDeliveredAt;
-    const intervalMs = intervalHours * 60 * 60 * 1000;
-    if (lastDeliveredAt) {
-      const elapsed = now.getTime() - new Date(lastDeliveredAt).getTime();
-      if (elapsed < intervalMs) continue;
-    }
-
-    due += 1;
-    const customerId = (sub.params as { customerId?: string }).customerId;
-    if (!customerId) {
-      console.warn("Skipping due subscription with no customerId", {
-        subscriptionId: sub.id,
-      });
-      continue;
-    }
-
-    const data: BriefingTriggerData = {
-      triggerType: "scheduled",
-      customerId,
-      scheduledTime: now.toISOString(),
-    };
-
-    const ok = await deliverWebhookToSubscription(
-      sub,
-      EVENT_NAME_BRIEFING_TRIGGER,
-      data as unknown as Record<string, unknown>,
-      `${customerId}:${data.scheduledTime}`,
-    );
-    if (ok) {
-      delivered += 1;
-      // Update lastDeliveredAt in the subscription params
-      const updatedParams = { ...(sub.params as Record<string, unknown>), lastDeliveredAt: now.toISOString() };
-      await subscriptionStore.put(sub.key, { ...sub, params: updatedParams });
-      console.log("Delivered briefing trigger", { customerId, subscriptionId: sub.id });
-    } else {
-      failed += 1;
-      console.error("Failed to deliver briefing trigger", { customerId, subscriptionId: sub.id });
-    }
-  }
-
-  if (due > 0) {
-    console.log("Schedule check complete", { due, delivered, failed });
-  }
-
-  return { activeSubscriptions: active.length, due, delivered, failed };
-}
-
-// ---------------------------------------------------------------------------
-// Manual trigger (POST /trigger-briefing/{customerId})
-// ---------------------------------------------------------------------------
-
 export interface ManualTriggerResult {
   eventId: string;
   delivered: boolean;
 }
 
-export async function triggerBriefingForCustomer(
-  customerId: string,
-  reason: string | undefined,
-  now: Date = new Date(),
-): Promise<ManualTriggerResult> {
-  const subscriptions = await subscriptionStore.listByEvent(EVENT_NAME_BRIEFING_TRIGGER);
-  const nowMs = now.getTime();
-  const matching = subscriptions.filter(
-    (s) =>
-      s.expiresAt > nowMs &&
-      (s.params as { customerId?: string }).customerId === customerId,
-  );
-
-  if (matching.length === 0) {
-    console.warn("Manual trigger found no active subscription for customer", {
-      customerId,
-    });
-    return { eventId: randomUUID(), delivered: false };
-  }
-
-  const data: BriefingTriggerData = {
-    triggerType: "manual",
-    customerId,
-    scheduledTime: now.toISOString(),
-    ...(reason !== undefined ? { reason } : {}),
-  };
-
-  let anyDelivered = false;
-  const eventId = randomUUID();
-  for (const sub of matching) {
-    const ok = await deliverWebhookToSubscription(
-      sub,
-      EVENT_NAME_BRIEFING_TRIGGER,
-      data as unknown as Record<string, unknown>,
-      `${customerId}:${data.scheduledTime}`,
-    );
-    if (ok) anyDelivered = true;
-  }
-
-  return { eventId, delivered: anyDelivered };
+/** What one scheduler instance exposes: its Lambda entry point and the paths it runs. */
+export interface SchedulerServer {
+  events: EventsExtension;
+  handler: (event: unknown) => Promise<APIGatewayProxyResult | void>;
+  runScheduleCheck(now?: Date): Promise<ScheduleCheckSummary>;
+  triggerBriefingForCustomer(
+    customerId: string,
+    reason: string | undefined,
+    now?: Date,
+  ): Promise<ManualTriggerResult>;
 }
 
-// ---------------------------------------------------------------------------
-// Manual trigger REST surface
-// ---------------------------------------------------------------------------
+/** Wire the server around a store and a delivery recorder (injectable for tests). */
+export function createSchedulerServer(
+  options: {
+    store?: AppSubscriptionStore;
+    recorder?: DeliveryRecorder;
+  } = {},
+): SchedulerServer {
+  const store = options.store ?? new DynamoDBWebhookSubscriptionStore();
+  const recorder = options.recorder ?? new DeliveryRecorder();
 
-function isTriggerBriefingRequest(event: APIGatewayProxyEvent): boolean {
-  return (event.path || "").includes("/trigger-briefing/");
+  const events = new EventsExtension({
+    webhookTtlMs: WEBHOOK_TTL_MS,
+    webhookSender: recorder.sender,
+    webhookStore: store,
+    webhookRetryDelaysMs: WEBHOOK_RETRY_DELAYS_MS,
+    getPrincipal: principalOf,
+    onerror: logEventsError,
+  });
+
+  const triggers: EmitOnlyEventHandle<BriefingTriggerData> = events.registerEvent(
+    EVENT_NAME_BRIEFING_TRIGGER,
+    {
+      description:
+        "Emitted per customer schedule to trigger earthquake briefing generation",
+      emitOnly: true,
+      inputSchema: briefingArgumentsSchema,
+      payloadSchema: briefingTriggerDataSchema,
+      // Poll would read a per-instance buffer and push needs a held-open stream;
+      // neither works on Lambda behind API Gateway, so webhook is the only mode.
+      delivery: { poll: false, push: false },
+      // A trigger is for one customer.
+      match: (_ctx, event, args) => args.customerId === event.data.customerId,
+    },
+  );
+
+  const mcpHandler = createMcpLambdaHandler(
+    () =>
+      new McpServer(
+        { name: "scheduler-briefing", version: "1.0.0" },
+        { extensions: [events] },
+      ),
+  );
+
+  /** Emit one trigger per entry, wait for delivery, and return who acknowledged each. */
+  async function emitTriggers(
+    triggersToSend: { eventId: string; data: BriefingTriggerData }[],
+  ): Promise<Map<string, ReadonlySet<string>>> {
+    for (const { eventId, data } of triggersToSend) {
+      await triggers.emit({ eventId, timestamp: data.scheduledTime, data });
+    }
+    await settleDeliveries(events);
+    const acknowledged = new Map<string, ReadonlySet<string>>();
+    for (const { eventId } of triggersToSend) {
+      acknowledged.set(eventId, new Set(recorder.acknowledged(eventId)));
+    }
+    recorder.forget(acknowledged.keys());
+    return acknowledged;
+  }
+
+  async function runScheduleCheck(
+    now: Date = new Date(),
+  ): Promise<ScheduleCheckSummary> {
+    const nowMs = now.getTime();
+    const scheduledTime = now.toISOString();
+    let active = 0;
+    // Due subscriptions, grouped by customer: one trigger per customer.
+    const dueByCustomer = new Map<string, string[]>();
+
+    for await (const { record, lastDeliveredAt } of store.list(
+      EVENT_NAME_BRIEFING_TRIGGER,
+    )) {
+      if (record.expiresAt <= nowMs) continue;
+      active += 1;
+      const args = briefingArgumentsSchema.safeParse(record.arguments);
+      if (!args.success || args.data.intervalHours === undefined) continue;
+      const { intervalHours, customerId } = args.data;
+      if (lastDeliveredAt !== undefined) {
+        const elapsed = nowMs - Date.parse(lastDeliveredAt);
+        if (elapsed < intervalHours * 60 * 60 * 1000) continue;
+      }
+      if (customerId === undefined) {
+        console.warn("Skipping due subscription with no customerId", {
+          subscriptionId: record.id,
+        });
+        continue;
+      }
+      const ids = dueByCustomer.get(customerId) ?? [];
+      ids.push(record.id);
+      dueByCustomer.set(customerId, ids);
+    }
+
+    const due = [...dueByCustomer.values()].reduce((n, ids) => n + ids.length, 0);
+    console.log("Schedule check", { activeSubscriptions: active, due });
+    if (dueByCustomer.size === 0) {
+      return { activeSubscriptions: active, due: 0, delivered: 0, failed: 0 };
+    }
+
+    const sends = [...dueByCustomer.keys()].map((customerId) => ({
+      customerId,
+      eventId: `${customerId}:${scheduledTime}`,
+      data: {
+        triggerType: "scheduled" as const,
+        customerId,
+        scheduledTime,
+      },
+    }));
+    const acknowledged = await emitTriggers(sends);
+
+    let delivered = 0;
+    let failed = 0;
+    for (const { customerId, eventId } of sends) {
+      const acked = acknowledged.get(eventId) ?? new Set<string>();
+      for (const id of dueByCustomer.get(customerId) ?? []) {
+        if (acked.has(id) && (await store.markDelivered(id, scheduledTime))) {
+          delivered += 1;
+          console.log("Delivered briefing trigger", { customerId, subscriptionId: id });
+        } else {
+          failed += 1;
+          console.error("Failed to deliver briefing trigger", {
+            customerId,
+            subscriptionId: id,
+          });
+        }
+      }
+    }
+    console.log("Schedule check complete", { due, delivered, failed });
+    return { activeSubscriptions: active, due, delivered, failed };
+  }
+
+  async function triggerBriefingForCustomer(
+    customerId: string,
+    reason: string | undefined,
+    now: Date = new Date(),
+  ): Promise<ManualTriggerResult> {
+    const eventId = randomUUID();
+    const data: BriefingTriggerData = {
+      triggerType: "manual",
+      customerId,
+      scheduledTime: now.toISOString(),
+      ...(reason !== undefined ? { reason } : {}),
+    };
+    const acknowledged = await emitTriggers([{ eventId, data }]);
+    const delivered = (acknowledged.get(eventId)?.size ?? 0) > 0;
+    if (!delivered) {
+      console.warn("Manual trigger was not delivered to any subscription", {
+        customerId,
+      });
+    }
+    return { eventId, delivered };
+  }
+
+  async function handleManualTrigger(
+    event: APIGatewayProxyEvent,
+  ): Promise<APIGatewayProxyResult> {
+    if (event.httpMethod.toUpperCase() !== "POST") {
+      return json(405, { error: "trigger-briefing accepts POST only" });
+    }
+    const parsed = customerIdSchema.safeParse(triggerCustomerId(event));
+    if (!parsed.success) {
+      return json(400, { error: "customerId must be a valid UUID" });
+    }
+    const rawBody = event.body
+      ? event.isBase64Encoded
+        ? Buffer.from(event.body, "base64").toString("utf8")
+        : event.body
+      : "";
+    let bodyJson: unknown;
+    try {
+      bodyJson = rawBody ? JSON.parse(rawBody) : undefined;
+    } catch {
+      bodyJson = undefined;
+    }
+    const result = await triggerBriefingForCustomer(parsed.data, extractReason(bodyJson));
+    return json(200, result);
+  }
+
+  async function handleEmitTest(
+    event: APIGatewayProxyEvent,
+  ): Promise<APIGatewayProxyResult> {
+    if (event.httpMethod.toUpperCase() !== "POST") {
+      return json(405, { error: "POST only" });
+    }
+    let body: { customerId?: unknown; reason?: unknown };
+    try {
+      body = JSON.parse(event.body ?? "{}") as typeof body;
+    } catch {
+      return json(400, { error: "body must be JSON" });
+    }
+    const customerId = customerIdSchema.safeParse(body.customerId);
+    if (!customerId.success) {
+      return json(400, { error: "customerId required" });
+    }
+    const result = await triggerBriefingForCustomer(
+      customerId.data,
+      typeof body.reason === "string" ? body.reason : undefined,
+    );
+    return json(200, { delivered: result.delivered, count: result.delivered ? 1 : 0 });
+  }
+
+  const handler = async (
+    event: unknown,
+  ): Promise<APIGatewayProxyResult | void> => {
+    if (isApiGatewayEvent(event)) {
+      const path = event.path || "";
+      if (path.includes("/emit-test-event")) {
+        return handleEmitTest(event);
+      }
+      if (path.includes("/trigger-briefing/")) {
+        try {
+          return await handleManualTrigger(event);
+        } catch (error) {
+          console.error("Unhandled manual trigger error", error);
+          return json(500, { error: "Internal Server Error" });
+        }
+      }
+      // MCP protocol (events/list, events/subscribe, events/unsubscribe).
+      return mcpHandler(event);
+    }
+    // EventBridge scheduled tick: run the schedule check.
+    await runScheduleCheck();
+  };
+
+  return { events, handler, runScheduleCheck, triggerBriefingForCustomer };
+}
+
+const JSON_HEADERS = { "Content-Type": "application/json" } as const;
+
+function json(statusCode: number, body: unknown): APIGatewayProxyResult {
+  return { statusCode, headers: JSON_HEADERS, body: JSON.stringify(body) };
 }
 
 function triggerCustomerId(event: APIGatewayProxyEvent): string | undefined {
@@ -241,96 +327,6 @@ function extractReason(body: unknown): string | undefined {
   return undefined;
 }
 
-async function handleManualTrigger(
-  event: APIGatewayProxyEvent,
-): Promise<APIGatewayProxyResult> {
-  if (event.httpMethod.toUpperCase() !== "POST") {
-    return {
-      statusCode: 405,
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ error: "trigger-briefing accepts POST only" }),
-    };
-  }
-
-  const parsed = customerIdSchema.safeParse(triggerCustomerId(event));
-  if (!parsed.success) {
-    return {
-      statusCode: 400,
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ error: "customerId must be a valid UUID" }),
-    };
-  }
-
-  const rawBody = event.body
-    ? event.isBase64Encoded
-      ? Buffer.from(event.body, "base64").toString("utf8")
-      : event.body
-    : "";
-  let bodyJson: unknown;
-  try { bodyJson = rawBody ? JSON.parse(rawBody) : undefined; } catch { bodyJson = undefined; }
-  const reason = extractReason(bodyJson);
-  const result = await triggerBriefingForCustomer(parsed.data, reason);
-
-  return {
-    statusCode: 200,
-    headers: JSON_HEADERS,
-    body: JSON.stringify(result),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Test emit endpoint (POST /emit-test-event)
-// ---------------------------------------------------------------------------
-
-function isEmitTestRequest(event: APIGatewayProxyEvent): boolean {
-  return (event.path || "").includes("/emit-test-event");
-}
-
-async function handleEmitTest(
-  event: APIGatewayProxyEvent,
-): Promise<APIGatewayProxyResult> {
-  if (event.httpMethod.toUpperCase() !== "POST") {
-    return { statusCode: 405, headers: JSON_HEADERS, body: JSON.stringify({ error: "POST only" }) };
-  }
-  const body = JSON.parse(event.body ?? "{}") as {
-    customerId?: string;
-    reason?: string;
-  };
-  if (!body.customerId) {
-    return { statusCode: 400, headers: JSON_HEADERS, body: JSON.stringify({ error: "customerId required" }) };
-  }
-
-  // Deliver to all active briefing.trigger subscriptions for this customer.
-  const subs = await subscriptionStore.listByEvent(EVENT_NAME_BRIEFING_TRIGGER);
-  const nowMs = Date.now();
-  const matching = subs.filter(
-    (s) => s.expiresAt > nowMs && (s.params as { customerId?: string }).customerId === body.customerId,
-  );
-
-  let delivered = 0;
-  for (const sub of matching) {
-    const data: BriefingTriggerData = {
-      triggerType: "manual",
-      customerId: body.customerId,
-      scheduledTime: new Date().toISOString(),
-      ...(body.reason ? { reason: body.reason } : {}),
-    };
-    const ok = await deliverWebhookToSubscription(
-      sub,
-      EVENT_NAME_BRIEFING_TRIGGER,
-      data as unknown as Record<string, unknown>,
-      `${body.customerId}:${data.scheduledTime}`,
-    );
-    if (ok) delivered += 1;
-  }
-
-  return { statusCode: 200, headers: JSON_HEADERS, body: JSON.stringify({ delivered: delivered > 0, count: delivered }) };
-}
-
-// ---------------------------------------------------------------------------
-// Lambda entry point (dual trigger)
-// ---------------------------------------------------------------------------
-
 function isApiGatewayEvent(event: unknown): event is APIGatewayProxyEvent {
   return (
     typeof event === "object" &&
@@ -340,32 +336,13 @@ function isApiGatewayEvent(event: unknown): event is APIGatewayProxyEvent {
   );
 }
 
+/** The Lambda instance's server, created lazily so importing this module has no side effects. */
+let instance: SchedulerServer | undefined;
+
+/** Lambda entry point (dual trigger). */
 export const handler = async (
   event: unknown,
 ): Promise<APIGatewayProxyResult | void> => {
-  if (isApiGatewayEvent(event)) {
-    // Test emit endpoint
-    if (isEmitTestRequest(event)) {
-      return handleEmitTest(event);
-    }
-    // Manual trigger route takes priority
-    if (isTriggerBriefingRequest(event)) {
-      try {
-        return await handleManualTrigger(event);
-      } catch (error) {
-        console.error("Unhandled manual trigger error", error);
-        return {
-          statusCode: 500,
-          headers: JSON_HEADERS,
-          body: JSON.stringify({ error: "Internal Server Error" }),
-        };
-      }
-    }
-
-    // MCP protocol (events/list, events/subscribe, events/unsubscribe)
-    return mcpHandler(event);
-  }
-
-  // EventBridge scheduled tick — run the schedule check
-  await runScheduleCheck();
+  instance ??= createSchedulerServer();
+  return instance.handler(event);
 };

@@ -1,53 +1,61 @@
 /**
  * Webhook Receiver Lambda handler (task 5.4).
  *
- * This API Gateway proxy Lambda is the webhook callback endpoint that both MCP
- * servers deliver events to (the MCP Client/Host side of the experimental MCP
- * Events extension). For each delivery it:
+ * This API Gateway proxy Lambda is the webhook callback endpoint both MCP
+ * servers deliver to: the receiving side of the MCP Events extension's webhook
+ * delivery mode (SEP-3415). Deliveries arrive at `POST /webhook/{customerId}`,
+ * the per-customer callback URL the Subscription Manager subscribes with
+ * (`POST /webhook`, without a customer, is still accepted for events).
  *
- * 1. Extracts the `X-MCP-Subscription-Id` routing header (Requirement 3.1).
- * 2. Resolves that subscription's Standard Webhooks signing secret by calling
- *    the Data API (`GET /subscriptions/{subscriptionId}`) over IAM SigV4-signed
- *    HTTPS. The Data API returns the **plaintext** `whsec_` value — it decrypts
- *    the stored ciphertext at its storage boundary — so the Webhook Receiver
- *    performs **no KMS operations** and holds no KMS permissions (Requirements
- *    17.9, 3.1).
- * 3. Verifies the Standard Webhooks HMAC-SHA256 signature against that
- *    per-subscription secret using the shared signature library (task 5.1),
- *    rejecting replayed / expired deliveries (Requirements 3.1, 3.2, 3.3).
- * 4. On success, enqueues the raw event body to SQS with the `subscriptionId`
- *    as a message attribute so the agent Lambda can route it to the right
- *    customer (Requirement 3.4), and returns 200 quickly (Requirements 3.5,
- *    19.2: validate + enqueue within 100 ms).
+ * Every POST carries the Standard Webhooks headers and `X-MCP-Subscription-Id`.
+ * A body with a top-level `type` is a control envelope; any other body is an
+ * event occurrence.
  *
- * The event queue is **FIFO**, and each delivery is enqueued under
- * `MessageGroupId = customerId`. SQS then serializes all events for a single
- * customer while still letting different customers proceed concurrently, which
- * is what the agent's per-customer session lock requires — two concurrently
- * delivered events for the same customer would otherwise race for that lock and
- * one would fail. `MessageDeduplicationId` is the emitting event's `eventId`, so
- * a delivery the MCP server retries (for example after a lost response) is
- * enqueued only once within the deduplication window.
+ * **Events, `gap` and `terminated` envelopes.** The receiver:
  *
- * HTTP status mapping (Requirements 3.2, 3.3, 3.4, 3.5). The verification
- * outcomes from {@link verifyWebhook} are split between client-error (400) and
- * unauthorized (401) deliberately:
+ * 1. Resolves the subscription's signing secret and owning customer from the
+ *    Data API (`GET /subscriptions/{subscriptionId}`, IAM SigV4). The Data API
+ *    returns the plaintext `whsec_` (it decrypts at its storage boundary), so
+ *    the receiver performs no KMS operations (Requirements 17.9, 3.1).
+ * 2. Verifies the HMAC-SHA256 signature over the raw body and rejects stale
+ *    timestamps (Requirements 3.1, 3.2, 3.3), and checks that the subscription
+ *    belongs to the customer in the callback path.
+ * 3. Enqueues the raw body to the FIFO event queue with the `subscriptionId`
+ *    as a message attribute, then returns 200 (Requirements 3.4, 3.5, 19.2).
+ *    `gap` and `terminated` envelopes are forwarded the same way, as SEP-3415
+ *    requires; the agent recognizes and logs them.
  *
- * - missing `X-MCP-Subscription-Id` header   -> 400 (malformed request)
- * - missing Standard Webhooks headers        -> 400 (malformed request)
- * - non-numeric `webhook-timestamp`          -> 400 (malformed request)
- * - timestamp outside the tolerance window   -> 401 (replayed/expired, discard)
- * - invalid / mismatched signature           -> 401 (inauthentic, discard)
- * - empty/unusable secret or customerId for the subscription -> 401 (cannot authenticate)
- * - subscription id not found by the Data API  -> 401 (cannot authenticate)
- * - valid signature                          -> 200 (enqueued)
+ * `MessageGroupId` is the `customerId`, so SQS serializes every event for one
+ * customer while different customers proceed concurrently, which is what the
+ * agent's per-customer session lock needs. `MessageDeduplicationId` is the
+ * `webhook-id` header: SEP-3415 makes it unique per message (one event on one
+ * subscription) and stable across the server's retries of that message, so a
+ * retried delivery is enqueued once. (The `eventId` would be wrong here: it is
+ * shared by every subscription the event matches.)
  *
- * Replayed/expired and bad-signature deliveries are discarded with 401 per
- * Requirements 3.2/3.3, while structurally malformed requests (no subscription
- * id, missing/garbled headers) get 400. An unexpected internal failure (for
- * example the Data API being unreachable, or SQS rejecting the send) surfaces
- * as 500 so the MCP server retries the delivery rather than silently losing the
- * event.
+ * **`verification` envelopes.** Before an MCP server creates a subscription it
+ * POSTs a signed challenge and creates the subscription only if it is echoed
+ * back (`{"challenge": ...}` in a 2xx body). This arrives while the
+ * Subscription Manager's `events/subscribe` is in flight, so the Data API
+ * usually has no record for the id yet. The receiver echoes the challenge only
+ * if the signature verifies with the id's stored secret (a subscription
+ * re-created after it lapsed) or with one of the customer's pending secrets,
+ * which the Subscription Manager registers before subscribing (SEP-3415
+ * "Endpoint verification"). Verification envelopes are never enqueued.
+ *
+ * HTTP status mapping:
+ *
+ * - missing `X-MCP-Subscription-Id`, missing/garbled Standard Webhooks
+ *   headers, or a callback path that is not `/webhook[/{customerId}]` -> 400
+ * - stale timestamp, bad signature, subscription with no usable secret, or a
+ *   subscription that belongs to another customer than the path names -> 401
+ * - unknown subscription id on an event or control envelope -> 503, so the
+ *   server retries: the subscribe response may not have reached the Data API
+ *   yet (SEP-3415 "Subscribe and delivery race")
+ * - verification envelope no secret verifies -> 401 (the subscribe fails)
+ * - verified -> 200
+ * - unexpected internal failure (Data API or SQS unavailable) -> 500, so the
+ *   server retries rather than losing the event
  */
 
 import { Sha256 } from "@aws-crypto/sha256-js";
@@ -57,6 +65,8 @@ import { SignatureV4 } from "@smithy/signature-v4";
 import type { HttpRequest } from "@smithy/types";
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
 
+import { customerIdSchema, webhookControlBodySchema } from "@mcp-events/shared";
+
 import { getSubscriptionId, verifyWebhook } from "./signature.js";
 
 /** Message attribute name carrying the subscription id on the SQS message. */
@@ -64,8 +74,8 @@ export const SUBSCRIPTION_ID_ATTRIBUTE = "subscriptionId";
 
 /**
  * Maximum length SQS allows for `MessageDeduplicationId` (and `MessageGroupId`).
- * An id longer than this would make `SendMessage` fail, so an oversized event id
- * is ignored in favour of the queue's content-based deduplication.
+ * An id longer than this would make `SendMessage` fail, so an oversized
+ * `webhook-id` is ignored in favour of the queue's content-based deduplication.
  */
 const MAX_DEDUPLICATION_ID_LENGTH = 128;
 
@@ -92,16 +102,19 @@ export type SubscriptionLookup = (
 ) => Promise<SubscriptionLookupResult>;
 
 /**
- * SigV4-sign `GET {DATA_API_URL}/subscriptions/{id}` for the `execute-api`
- * service and deliver it with the global `fetch` (Node 20+). Credentials come
- * from the Lambda execution role via the default provider chain. The Data API
- * returns the plaintext `whsec_` in the `secret` field (Requirement 17.9).
+ * Lists a customer's pending secrets (registered by the Subscription Manager
+ * around each `events/subscribe`) from the Data API. Tests override it via
+ * {@link setPendingSecretsLookupForTesting}.
  */
-const defaultLookup: SubscriptionLookup = async (subscriptionId) => {
-  const baseUrl = dataApiUrl().replace(/\/+$/, "");
-  const target = `${baseUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`;
-  const url = new URL(target);
+export type PendingSecretsLookup = (customerId: string) => Promise<string[]>;
 
+/**
+ * SigV4-sign a `GET` for the `execute-api` service and deliver it with the
+ * global `fetch` (Node 20+). Credentials come from the Lambda execution role
+ * via the default provider chain.
+ */
+async function signedGet(target: string): Promise<SubscriptionLookupResult> {
+  const url = new URL(target);
   const signer = new SignatureV4({
     service: "execute-api",
     region:
@@ -109,7 +122,6 @@ const defaultLookup: SubscriptionLookup = async (subscriptionId) => {
     credentials: defaultProvider(),
     sha256: Sha256,
   });
-
   const toSign: HttpRequest = {
     method: "GET",
     protocol: url.protocol,
@@ -119,19 +131,39 @@ const defaultLookup: SubscriptionLookup = async (subscriptionId) => {
     headers: { host: url.host, accept: "application/json" },
     body: undefined,
   };
-
   const signed = await signer.sign(toSign);
-
-  const response = await fetch(target, {
-    method: "GET",
-    headers: signed.headers,
-  });
-
+  const response = await fetch(target, { method: "GET", headers: signed.headers });
   return { statusCode: response.status, body: await response.text() };
+}
+
+/**
+ * `GET {DATA_API_URL}/subscriptions/{id}`. The Data API returns the plaintext
+ * `whsec_` in the `secret` field (Requirement 17.9).
+ */
+const defaultLookup: SubscriptionLookup = (subscriptionId) =>
+  signedGet(
+    `${dataApiUrl().replace(/\/+$/, "")}/subscriptions/${encodeURIComponent(subscriptionId)}`,
+  );
+
+/** `GET {DATA_API_URL}/backend/customers/{id}/pending-secrets`: the plaintext secrets. */
+const defaultPendingSecretsLookup: PendingSecretsLookup = async (customerId) => {
+  const result = await signedGet(
+    `${dataApiUrl().replace(/\/+$/, "")}/backend/customers/${encodeURIComponent(
+      customerId,
+    )}/pending-secrets`,
+  );
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    throw new Error(`Data API pending-secrets lookup returned ${result.statusCode}`);
+  }
+  const parsed = JSON.parse(result.body) as { secrets?: { secret?: unknown }[] };
+  return (parsed.secrets ?? [])
+    .map((entry) => entry.secret)
+    .filter((secret): secret is string => typeof secret === "string" && secret.length > 0);
 };
 
-/** Module-level lookup singleton (test seam). */
+/** Module-level lookup singletons (test seams). */
 let lookup: SubscriptionLookup = defaultLookup;
+let pendingSecretsLookup: PendingSecretsLookup = defaultPendingSecretsLookup;
 
 /**
  * Override the Data API {@link SubscriptionLookup}. Test seam only — production
@@ -142,6 +174,16 @@ export function setSubscriptionLookupForTesting(
   override: SubscriptionLookup | undefined,
 ): void {
   lookup = override ?? defaultLookup;
+}
+
+/**
+ * Override the Data API {@link PendingSecretsLookup}. Test seam only. Pass
+ * `undefined` to reset back to the default SigV4 implementation.
+ */
+export function setPendingSecretsLookupForTesting(
+  override: PendingSecretsLookup | undefined,
+): void {
+  pendingSecretsLookup = override ?? defaultPendingSecretsLookup;
 }
 
 /** Lazily-created SQS client, reused across warm invocations. */
@@ -244,31 +286,99 @@ function extractSubscription(body: string): ResolvedSubscription | undefined {
 }
 
 /**
- * Pull the emitting event's id out of the raw delivery body for use as the SQS
- * FIFO `MessageDeduplicationId`, so a webhook the MCP server re-delivers (for
- * example after a lost response) is enqueued only once inside the 5-minute
- * deduplication window. Returns `undefined` when the body carries no usable id,
- * in which case the queue's content-based deduplication applies instead.
+ * The callback path's customer: `undefined` for `/webhook`, the customer id for
+ * `/webhook/{customerId}`, and `null` for any other path.
  */
-function extractEventId(payload: string): string | undefined {
-  let parsed: unknown;
+export function callbackCustomerId(path: string | undefined): string | undefined | null {
+  const segments = (path ?? "").split("/").filter((s) => s.length > 0);
+  if (segments.length === 1 && segments[0] === "webhook") return undefined;
+  if (segments.length === 2 && segments[0] === "webhook") {
+    const parsed = customerIdSchema.safeParse(decodeURIComponent(segments[1]));
+    return parsed.success ? parsed.data : null;
+  }
+  return null;
+}
+
+/** The body's top-level `type`, when it is a JSON object with one (a control envelope). */
+function controlTypeOf(payload: string): string | undefined {
   try {
-    parsed = JSON.parse(payload);
+    const parsed = JSON.parse(payload) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const { type } = parsed as { type?: unknown };
+      return typeof type === "string" ? type : undefined;
+    }
   } catch {
-    return undefined;
+    // Not JSON: treated as an event, which the agent rejects to the DLQ.
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
+  return undefined;
+}
+
+/**
+ * The SQS FIFO `MessageDeduplicationId`: the `webhook-id` header, unique per
+ * delivered message and stable across the server's retries of it (SEP-3415).
+ * `undefined` when absent or too long, in which case the queue's content-based
+ * deduplication applies instead.
+ */
+function deduplicationIdOf(
+  headers: Record<string, string | undefined>,
+): string | undefined {
+  const entry = Object.entries(headers).find(
+    ([name]) => name.toLowerCase() === "webhook-id",
+  );
+  const id = entry?.[1];
+  if (!id || id.length > MAX_DEDUPLICATION_ID_LENGTH) return undefined;
+  return id;
+}
+
+/**
+ * Answer a `verification` envelope: echo its challenge when the signature
+ * verifies with the subscription id's stored secret (a subscription re-created
+ * after it lapsed) or one of the path customer's pending secrets.
+ */
+async function handleVerification(
+  payload: string,
+  headers: Record<string, string | undefined>,
+  subscriptionId: string,
+  pathCustomerId: string | undefined,
+): Promise<APIGatewayProxyResult> {
+  const parsed = webhookControlBodySchema.safeParse(JSON.parse(payload));
+  if (!parsed.success || parsed.data.type !== "verification") {
+    return jsonResponse(400, { error: "Invalid verification body" });
   }
-  const { eventId } = parsed as { eventId?: unknown };
-  if (
-    typeof eventId !== "string" ||
-    eventId.length === 0 ||
-    eventId.length > MAX_DEDUPLICATION_ID_LENGTH
-  ) {
-    return undefined;
+  const { challenge } = parsed.data;
+
+  const known = await lookup(subscriptionId);
+  if (known.statusCode >= 200 && known.statusCode < 300) {
+    const resolved = extractSubscription(known.body);
+    if (
+      resolved !== undefined &&
+      (pathCustomerId === undefined || resolved.customerId === pathCustomerId) &&
+      verifyWebhook(payload, headers, resolved.secret).valid
+    ) {
+      console.log("Answered webhook verification", { subscriptionId, with: "subscription" });
+      return jsonResponse(200, { challenge });
+    }
+  } else if (known.statusCode !== 404) {
+    throw new Error(`Data API subscription lookup returned ${known.statusCode}`);
   }
-  return eventId;
+
+  if (pathCustomerId !== undefined) {
+    for (const secret of await pendingSecretsLookup(pathCustomerId)) {
+      if (verifyWebhook(payload, headers, secret).valid) {
+        console.log("Answered webhook verification", {
+          subscriptionId,
+          customerId: pathCustomerId,
+          with: "pending",
+        });
+        return jsonResponse(200, { challenge });
+      }
+    }
+  }
+
+  // Not WARN: an unsolicited challenge (someone subscribing this URL with a
+  // secret of their own) is exactly what verification exists to refuse.
+  console.log("Refused webhook verification", { subscriptionId, customerId: pathCustomerId });
+  return jsonResponse(401, { error: "Verification refused" });
 }
 
 /**
@@ -290,18 +400,32 @@ export async function handler(
         error: "Missing X-MCP-Subscription-Id header",
       });
     }
+    const pathCustomerId = callbackCustomerId(event.path);
+    if (pathCustomerId === null) {
+      return jsonResponse(400, { error: "Unknown callback path" });
+    }
 
     const payload = readRawBody(event);
+    const controlType = controlTypeOf(payload);
 
-    // 2. Resolve the per-subscription secret and owning customer via the Data
+    // 2. A verification envelope is answered here and never enqueued.
+    if (controlType === "verification") {
+      return await handleVerification(payload, headers, subscriptionId, pathCustomerId);
+    }
+
+    // 3. Resolve the per-subscription secret and owning customer via the Data
     //    API (plaintext whsec_; the receiver performs no KMS operations —
     //    Requirement 17.9).
     const lookupResult = await lookup(subscriptionId);
     if (lookupResult.statusCode === 404) {
-      // Unknown subscription id: the delivery cannot be authenticated, so it is
-      // discarded like a bad signature (Requirement 3.2).
-      console.warn("Unknown subscription for delivery", { subscriptionId });
-      return jsonResponse(401, { error: "Unknown subscription" });
+      // The subscribe response may not have reached the Data API yet, so answer
+      // with a retryable status (SEP-3415 "Subscribe and delivery race"). INFO,
+      // not WARN: the server retries, and only a delivery it finally abandons
+      // is a failure, which the MCP server reports.
+      console.log("Unknown subscription for delivery; asking for a retry", {
+        subscriptionId,
+      });
+      return jsonResponse(503, { error: "Unknown subscription" });
     }
     if (lookupResult.statusCode < 200 || lookupResult.statusCode >= 300) {
       // Transient/upstream failure — do NOT 200 (nothing was enqueued). A 5xx
@@ -321,7 +445,7 @@ export async function handler(
     }
     const { secret, customerId } = resolved;
 
-    // 3. Verify the Standard Webhooks signature against the per-subscription
+    // 4. Verify the Standard Webhooks signature against the per-subscription
     //    secret (Requirements 3.1, 3.2, 3.3).
     const verification = verifyWebhook(payload, headers, secret);
     if (!verification.valid) {
@@ -346,25 +470,39 @@ export async function handler(
       }
     }
 
-    // 4. Enqueue the validated event with the subscriptionId attribute so the
-    //    agent can resolve it to a customer (Requirement 3.4).
-    //
-    //    The queue is FIFO and `MessageGroupId` is the `customerId`, so SQS
-    //    serializes every event for one customer while still processing
-    //    different customers concurrently (Requirement 19.5 — Lambda caps FIFO
-    //    concurrency at the number of active message groups). That is what the
-    //    agent's session lock needs: without it, two events for the same
-    //    customer are delivered concurrently and one loses the lock race.
-    //    `MessageDeduplicationId` is the emitting event's id, so a delivery the
-    //    MCP server retries after a lost response is enqueued only once.
-    const eventId = extractEventId(payload);
+    // 5. The callback path names the customer the subscription was made for.
+    if (pathCustomerId !== undefined && pathCustomerId !== customerId) {
+      console.warn("Delivery for another customer's subscription", {
+        subscriptionId,
+        pathCustomerId,
+      });
+      return jsonResponse(401, { error: "Subscription does not match callback URL" });
+    }
+
+    if (controlType !== undefined) {
+      const control = webhookControlBodySchema.safeParse(JSON.parse(payload));
+      if (!control.success) {
+        return jsonResponse(400, { error: `Invalid ${controlType} envelope` });
+      }
+      console.log("Received webhook control envelope", {
+        subscriptionId,
+        customerId,
+        type: control.data.type,
+      });
+    }
+
+    // 6. Enqueue the event (or the gap / terminated envelope) with the
+    //    subscriptionId attribute so the agent can resolve it to a customer
+    //    (Requirement 3.4). See the module docblock for the FIFO group and
+    //    deduplication ids.
+    const deduplicationId = deduplicationIdOf(headers);
     await getSqsClient().send(
       new SendMessageCommand({
         QueueUrl: eventQueueUrl(),
         MessageBody: payload,
         MessageGroupId: customerId,
-        ...(eventId !== undefined
-          ? { MessageDeduplicationId: eventId }
+        ...(deduplicationId !== undefined
+          ? { MessageDeduplicationId: deduplicationId }
           : {}),
         MessageAttributes: {
           [SUBSCRIPTION_ID_ATTRIBUTE]: {
@@ -375,7 +513,7 @@ export async function handler(
       }),
     );
 
-    // 5. Return 200 quickly to avoid webhook timeout/retry (Requirements 3.5,
+    // 7. Return 200 quickly to avoid webhook timeout/retry (Requirements 3.5,
     //    19.2).
     return jsonResponse(200, { enqueued: true });
   } catch (error) {

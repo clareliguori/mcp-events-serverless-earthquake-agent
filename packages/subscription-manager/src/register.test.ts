@@ -184,7 +184,7 @@ describe("registerCustomer", () => {
     expect(usgs.serverUrl).toBe(USGS_MCP_URL);
     expect(usgs.params.event).toBe("earthquake.detected");
     expect(usgs.params.customerId).toBe(CUSTOMER_ID);
-    expect(usgs.params.delivery.url).toBe(`${WEBHOOK_URL}/webhook`);
+    expect(usgs.params.delivery.url).toBe(`${WEBHOOK_URL}/webhook/${CUSTOMER_ID}`);
     expect(usgs.params.inputSchema).toEqual({
       minMagnitude: 4.5,
       region: "pacific",
@@ -212,7 +212,7 @@ describe("registerCustomer", () => {
       "22222222-2222-4222-8222-222222222222",
     );
     expect(usgsStore.body.serverEndpoint).toBe(USGS_MCP_URL);
-    expect(usgsStore.body.callbackUrl).toBe(`${WEBHOOK_URL}/webhook`);
+    expect(usgsStore.body.callbackUrl).toBe(`${WEBHOOK_URL}/webhook/${CUSTOMER_ID}`);
     expect(usgsStore.body.filterParams).toEqual({
       minMagnitude: 4.5,
       region: "pacific",

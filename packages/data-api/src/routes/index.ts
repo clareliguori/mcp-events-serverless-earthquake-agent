@@ -13,6 +13,11 @@
 
 import { deleteConfig, getConfig, listCustomers, putConfig } from "./config.js";
 import { getReport, listReports, createReport } from "./reports.js";
+import {
+  createPendingSecret,
+  deletePendingSecret,
+  listPendingSecrets,
+} from "./pending-secrets.js";
 import { getSessionMessages } from "./session.js";
 import {
   createSubscription,
@@ -63,6 +68,18 @@ export const routes: RouteDefinition[] = [
   // :customerId), so enforceCustomerAccess applies — IAM callers may read any
   // customer (Requirement 9.3).
   route("GET", "/backend/customers/:customerId/config", getConfig),
+
+  // --- Pending webhook secrets (IAM) --------------------------------------
+  // Registered by the Subscription Manager around each events/subscribe, read
+  // by the Webhook Receiver to answer the MCP server's endpoint verification
+  // handshake (SEP-3415) before the subscription record exists.
+  route(
+    "DELETE",
+    "/backend/customers/:customerId/pending-secrets/:pendingId",
+    deletePendingSecret,
+  ),
+  route("POST", "/backend/customers/:customerId/pending-secrets", createPendingSecret),
+  route("GET", "/backend/customers/:customerId/pending-secrets", listPendingSecrets),
 
   // --- Reports ------------------------------------------------------------
   route("GET", "/customers/:customerId/reports/:reportId", getReport),

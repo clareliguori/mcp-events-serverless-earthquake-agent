@@ -13,8 +13,6 @@
  * of each model.
  */
 
-import type { TypedEventOccurrence } from "@modelcontextprotocol/server";
-
 import type { Region } from "./constants.js";
 
 // ---------------------------------------------------------------------------
@@ -65,19 +63,30 @@ export interface SubscriptionParams {
 // ---------------------------------------------------------------------------
 
 /**
- * Event payload delivered via webhook by both MCP servers.
- * Extends the SDK's TypedEventOccurrence with app-specific constraints:
- * narrowed event name union and required (non-nullable) cursor.
+ * Event payload delivered via webhook by both MCP servers: an SEP-3415
+ * `EventOccurrence`, the body of every webhook POST that is not a control
+ * envelope (a body with a top-level `type`).
  */
 export interface McpEventPayload<
   TData extends EarthquakeDetectedData | BriefingTriggerData =
     | EarthquakeDetectedData
     | BriefingTriggerData,
-> extends TypedEventOccurrence<TData> {
-  /** Narrowed to this app's event types. */
+> {
+  /** Stable id of the upstream event, for deduplication within a subscription. */
+  eventId: string;
+  /** Event type name, narrowed to this app's event types. */
   name: "earthquake.detected" | "briefing.trigger";
-  /** Always provided in this app (earthquake ID or customer:scheduledTime). */
-  cursor: string;
+  /** ISO 8601 time the event occurred. */
+  timestamp: string;
+  /** Payload, valid against the event type's `payloadSchema`. */
+  data: TData;
+  /**
+   * Safe-to-persist watermark for the subscription. Optional and nullable per
+   * SEP-3415 ("absent means null"); this app does not replay from it.
+   */
+  cursor?: string | null;
+  /** Protocol / extension metadata, not governed by `payloadSchema`. */
+  _meta?: Record<string, unknown>;
 }
 
 /**

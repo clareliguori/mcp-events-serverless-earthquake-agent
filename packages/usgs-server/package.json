@@ -15,7 +15,7 @@
     "@aws-sdk/lib-dynamodb": "3.1056.0",
     "@mcp-events/mcp-server-core": "0.0.1",
     "@mcp-events/shared": "0.0.1",
-    "@modelcontextprotocol/sdk": "*",
+    "@modelcontextprotocol/server": "*",
     "standardwebhooks": "*",
     "zod": "*"
   },

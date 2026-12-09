@@ -23,11 +23,16 @@
  *    IAM-authed HTTPS and the Data API field-encrypts it at its storage
  *    boundary (Requirement 17.9).
  *
- * Both MCP server calls and the Data API call are IAM SigV4-signed. The MCP
- * calls use `@aws/run-mcp-servers-with-aws-lambda`'s
- * {@link StreamableHTTPClientWithSigV4Transport}; the Data API calls reuse the
- * same package's {@link createSigV4Fetch} so all server-to-server traffic is
- * signed for the `execute-api` service (Requirements 14.6, 17.6, 17.7).
+ * Both MCP server calls and the Data API call are IAM SigV4-signed with
+ * `@aws/run-mcp-servers-with-aws-lambda`'s {@link createSigV4Fetch}, so all
+ * server-to-server traffic is signed for the `execute-api` service
+ * (Requirements 14.6, 17.6, 17.7). The MCP calls are SEP-3415 `events/subscribe`
+ * and `events/unsubscribe` requests sent through the MCP SDK client on protocol
+ * revision 2026-07-28 (see `mcp-client.ts`). Each subscription's callback URL
+ * is per customer (`/webhook/{customerId}`), and the secret is registered as
+ * pending with the Data API for the duration of the subscribe, so the Webhook
+ * Receiver can answer the server's endpoint verification handshake (see
+ * `pending-secrets.ts`).
  *
  * ## Partial-failure handling (Requirement 8.1)
  *
@@ -60,13 +65,8 @@
  * `briefing.ts`.
  */
 
-import {
-  createSigV4Fetch,
-  StreamableHTTPClientWithSigV4Transport,
-} from "@aws/run-mcp-servers-with-aws-lambda";
-import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { EmptyResultSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { createSigV4Fetch } from "@aws/run-mcp-servers-with-aws-lambda";
+import type { FetchLike } from "@modelcontextprotocol/client";
 import { unmarshall } from "@aws-sdk/util-dynamodb";
 import type { AttributeValue } from "@aws-sdk/client-dynamodb";
 import type {
@@ -81,10 +81,15 @@ import {
   EVENT_NAME_BRIEFING_TRIGGER,
   EVENT_NAME_EARTHQUAKE_DETECTED,
   customerConfigSchema,
-  subscribeResultSchema,
 } from "@mcp-events/shared";
 import type { DynamoDBRecord, DynamoDBStreamEvent } from "aws-lambda";
 
+import {
+  subscribeWebhook,
+  toSubscribeResult,
+  unsubscribeWebhook,
+} from "./mcp-client.js";
+import { webhookCallbackUrl, withPendingSecret } from "./pending-secrets.js";
 import { generateWebhookSecret } from "./secret.js";
 
 // ---------------------------------------------------------------------------
@@ -146,17 +151,9 @@ function schedulerMcpUrl(): string {
   return requireEnv("SCHEDULER_MCP_URL");
 }
 
-/**
- * The webhook callback URL deliveries are POSTed to. `WEBHOOK_URL` is the
- * Webhook Receiver origin (e.g. `https://webhook.earthquake-agent.<domain>`);
- * the receiver serves deliveries at `POST /webhook`.
- */
-function webhookCallbackUrl(): string {
-  return `${requireEnv("WEBHOOK_URL").replace(/\/+$/, "")}/webhook`;
-}
 
 // ---------------------------------------------------------------------------
-// MCP subscribe seam (StreamableHTTPClientWithSigV4Transport)
+// MCP subscribe seam (SEP-3415 events/subscribe over SigV4)
 // ---------------------------------------------------------------------------
 
 /** Subscribe params plus the optional `customerId` extension the servers store. */
@@ -164,8 +161,8 @@ export type McpSubscribeParams = SubscribeParams & { customerId: string };
 
 /**
  * Calls an MCP server's `events/subscribe` method and returns the
- * {@link SubscribeResult}. The production implementation connects with
- * {@link StreamableHTTPClientWithSigV4Transport}; tests override it via
+ * {@link SubscribeResult}. The production implementation sends a SigV4-signed
+ * `events/subscribe` through the MCP SDK client; tests override it via
  * {@link setMcpSubscriberForTesting}.
  */
 export type McpSubscriber = (
@@ -174,51 +171,33 @@ export type McpSubscriber = (
 ) => Promise<SubscribeResult>;
 
 /**
- * Default MCP subscriber: connect to the server's MCP HTTP transport with an
- * IAM SigV4-signed Streamable HTTP transport, issue `events/subscribe`, and
- * validate the response against the shared {@link subscribeResultSchema}
- * (Requirements 14.3, 14.6, 17.6). A fresh client/connection is used per call
- * and always closed.
+ * Default MCP subscriber: a SigV4-signed SEP-3415 `events/subscribe` through
+ * the MCP SDK client (see `mcp-client.ts`), with the secret registered as
+ * pending for the customer while the call is in flight, so the Webhook
+ * Receiver can answer the server's endpoint verification handshake. The
+ * subscription arguments are the event type's filter/schedule arguments plus
+ * `customerId`, which the servers route by (Requirements 14.3, 14.6, 17.6).
  */
 const defaultMcpSubscriber: McpSubscriber = async (serverUrl, params) => {
-  const client = new Client(
-    { name: "subscription-manager", version: "1.0.0" },
-    { capabilities: {} },
+  const result = await withPendingSecret(
+    params.customerId,
+    params.delivery.secret,
+    () =>
+      subscribeWebhook(
+        serverUrl,
+        {
+          name: params.event,
+          arguments: { ...(params.inputSchema ?? {}), customerId: params.customerId },
+          url: params.delivery.url,
+          secret: params.delivery.secret,
+          ...(params.ttl !== undefined ? { ttlMs: params.ttl * 1000 } : {}),
+        },
+        getSigV4Fetch(),
+      ),
   );
-  const transport = new StreamableHTTPClientWithSigV4Transport(
-    new URL(serverUrl),
-    { service: "execute-api", region: signingRegion() },
-  );
-
-  await client.connect(transport);
-  try {
-    // Map our internal SubscribeParams shape to the MCP Events protocol wire
-    // format expected by the SDK's McpServer (events/subscribe).
-    // Include customerId in params so the server's subscription store can route
-    // by customer for schedule checks and manual triggers.
-    const wireParams = {
-      name: params.event,
-      delivery: {
-        mode: "webhook" as const,
-        url: params.delivery.url,
-        secret: params.delivery.secret,
-      },
-      params: {
-        ...(params.inputSchema ?? {}),
-        customerId: params.customerId,
-      },
-    };
-    return await client.request(
-      {
-        method: "events/subscribe",
-        params: wireParams,
-      },
-      subscribeResultSchema,
-    );
-  } finally {
-    await client.close();
-  }
+  return toSubscribeResult(result);
 };
+
 
 let mcpSubscriber: McpSubscriber = defaultMcpSubscriber;
 
@@ -385,48 +364,22 @@ export type McpUnsubscriber = (
   params: McpUnsubscribeParams,
 ) => Promise<"unsubscribed" | "not-found">;
 
-/** JSON-RPC error code the SDK returns when no subscription matches the key. */
-const SUBSCRIPTION_NOT_FOUND_CODE = -32016;
-
 /**
- * Default unsubscriber: SigV4-signed `events/unsubscribe`. The server resolves
- * the subscription from `(principal, delivery.url, name, params)` — the same
- * key `events/subscribe` derived — so the wire params must match what was
- * subscribed, including the `customerId` extension.
+ * Default unsubscriber: SigV4-signed SEP-3415 `events/unsubscribe`. The server
+ * resolves the subscription from `(principal, delivery.url, name, arguments)`,
+ * the same key `events/subscribe` derived, so the arguments must match what
+ * was subscribed, including the `customerId`.
  */
-const defaultMcpUnsubscriber: McpUnsubscriber = async (serverUrl, params) => {
-  const client = new Client(
-    { name: "subscription-manager", version: "1.0.0" },
-    { capabilities: {} },
+const defaultMcpUnsubscriber: McpUnsubscriber = (serverUrl, params) =>
+  unsubscribeWebhook(
+    serverUrl,
+    {
+      name: params.event,
+      arguments: { ...params.inputSchema, customerId: params.customerId },
+      url: params.deliveryUrl,
+    },
+    getSigV4Fetch(),
   );
-  const transport = new StreamableHTTPClientWithSigV4Transport(
-    new URL(serverUrl),
-    { service: "execute-api", region: signingRegion() },
-  );
-
-  await client.connect(transport);
-  try {
-    await client.request(
-      {
-        method: "events/unsubscribe",
-        params: {
-          name: params.event,
-          delivery: { url: params.deliveryUrl },
-          params: { ...params.inputSchema, customerId: params.customerId },
-        },
-      },
-      EmptyResultSchema,
-    );
-    return "unsubscribed";
-  } catch (error) {
-    if (error instanceof McpError && error.code === SUBSCRIPTION_NOT_FOUND_CODE) {
-      return "not-found";
-    }
-    throw error;
-  } finally {
-    await client.close();
-  }
-};
 
 let mcpUnsubscriber: McpUnsubscriber = defaultMcpUnsubscriber;
 
@@ -640,7 +593,7 @@ async function createSubscription(
   now: Date,
 ): Promise<SubscriptionOutcome> {
   const secret = generateWebhookSecret();
-  const callbackUrl = webhookCallbackUrl();
+  const callbackUrl = webhookCallbackUrl(customerId);
 
   const subscribeParams: McpSubscribeParams = {
     event: target.eventName,
@@ -868,14 +821,14 @@ export interface DeregistrationResult {
  * Reproduce the `events/unsubscribe` params for a stored subscription record,
  * or `undefined` when the record does not carry enough to rebuild the server's
  * key. The MCP server identifies a subscription by
- * `(principal, delivery.url, name, params)`, so the params must match what was
- * subscribed exactly.
+ * `(principal, delivery.url, name, arguments)`, so the arguments must match
+ * what was subscribed exactly.
  */
 function unsubscribeTargetFor(
   customerId: string,
   record: ExistingSubscription,
 ): { serverUrl: string; params: McpUnsubscribeParams } | undefined {
-  const deliveryUrl = record.callbackUrl ?? webhookCallbackUrl();
+  const deliveryUrl = record.callbackUrl ?? webhookCallbackUrl(customerId);
   if (record.eventName === EVENT_NAME_EARTHQUAKE_DETECTED) {
     return {
       serverUrl: usgsMcpUrl(),

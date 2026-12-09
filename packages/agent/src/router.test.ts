@@ -257,6 +257,34 @@ describe("routeRecord", () => {
     expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(1);
   });
 
+  it("acknowledges forwarded gap and terminated envelopes without routing or dead-lettering them", async () => {
+    const lookup = lookupReturningCustomer(CUSTOMER_ID);
+    setSubscriptionLookupForTesting(lookup);
+
+    const gap = await routeRecord(
+      makeRecord({ body: JSON.stringify({ type: "gap", cursor: "e1.4" }), subscriptionId: SUBSCRIPTION_ID }),
+    );
+    const terminated = await routeRecord(
+      makeRecord({
+        body: JSON.stringify({ type: "terminated", error: { code: -32024, message: "Forbidden" } }),
+        subscriptionId: SUBSCRIPTION_ID,
+      }),
+    );
+
+    expect(gap).toEqual({ status: "control", type: "gap", subscriptionId: SUBSCRIPTION_ID });
+    expect(terminated).toEqual({ status: "control", type: "terminated", subscriptionId: SUBSCRIPTION_ID });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+
+  it("dead-letters a record with an unknown control type", async () => {
+    sqsMock.on(SendMessageCommand).resolves({ MessageId: "dlq-4" });
+    const outcome = await routeRecord(
+      makeRecord({ body: JSON.stringify({ type: "something" }), subscriptionId: SUBSCRIPTION_ID }),
+    );
+    expect(outcome.status).toBe("dead-lettered");
+  });
+
   it("dead-letters a record whose body is not valid JSON", async () => {
     setSubscriptionLookupForTesting(lookupReturningCustomer(CUSTOMER_ID));
     sqsMock.on(SendMessageCommand).resolves({ MessageId: "dlq-4" });

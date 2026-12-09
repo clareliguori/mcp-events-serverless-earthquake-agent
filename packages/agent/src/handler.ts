@@ -135,8 +135,9 @@ async function processRoutedEvent(routed: RoutedEvent): Promise<void> {
 async function processRecord(record: SQSRecord): Promise<boolean> {
   try {
     const outcome = await routeRecord(record);
-    if (outcome.status === "dead-lettered") {
-      // Already sent to the DLQ by the router; treat as handled.
+    if (outcome.status === "dead-lettered" || outcome.status === "control") {
+      // Already sent to the DLQ by the router, or a control envelope it
+      // logged; treat as handled.
       return true;
     }
 

@@ -61,20 +61,31 @@ npm install
 This installs all workspaces. Shared dependencies (CDK, Strands SDK, MCP SDK,
 zod, etc.) are hoisted to the root `package.json`.
 
-The MCP SDK (`@modelcontextprotocol/server` and `@modelcontextprotocol/core`)
-is installed from vendored tarballs in `vendor/` — these are built from a
-[fork](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-bufferemits-and-examples)
-of the upstream MCP TypeScript SDK that adds serverless support
-(`WebhookSubscriptionStore` interface, `serverless` mode, and `flush()`). To
-regenerate the tarballs after updating the fork:
+The MCP SDK (`@modelcontextprotocol/server`, `@modelcontextprotocol/client` and
+`@modelcontextprotocol/core`) is installed from vendored tarballs in `vendor/`.
+They are built from the draft SEP-3415 Events support in
+[typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)
+(branch `feature/ext-events-sep-3415`) plus one commit (branch
+[`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
+on Clare's fork) that adds what a serverless host needs: `EventsExtension.settled()`, which resolves once every
+webhook delivery started so far has been acknowledged or abandoned, and the
+`webhookRetryDelaysMs` option, so retries fit inside one Lambda invocation. A
+root `overrides` entry makes the server and client tarballs use the vendored
+core. To regenerate the tarballs:
 
 ```bash
-cd ~/code/mcp/typescript-sdk
-pnpm install && pnpm -r build
-pnpm --filter @modelcontextprotocol/core pack --pack-destination /tmp/mcp-sdk-packs/
-pnpm --filter @modelcontextprotocol/server pack --pack-destination /tmp/mcp-sdk-packs/
-cp /tmp/mcp-sdk-packs/*.tgz ~/code/mcp-triggers-events-samples/vendor/
-cd ~/code/mcp-triggers-events-samples && npm install
+cd ~/code/mcp/typescript-sdk            # the PR branch plus the serverless commit
+pnpm install
+pnpm --filter @modelcontextprotocol/core --filter @modelcontextprotocol/core-internal \
+  --filter @modelcontextprotocol/server --filter @modelcontextprotocol/client run build
+for p in core server client; do
+  (cd packages/$p && pnpm pack --pack-destination /tmp/mcp-sdk-packs/)
+done
+for p in core server client; do
+  cp /tmp/mcp-sdk-packs/modelcontextprotocol-$p-*.tgz \
+    ~/code/mcp-events-serverless-earthquake-agent/vendor/modelcontextprotocol-$p-2.4.0-sep3415.tgz
+done
+cd ~/code/mcp-events-serverless-earthquake-agent && npm install
 ```
 
 ## Build

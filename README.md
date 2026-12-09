@@ -1,8 +1,9 @@
 # MCP Events Serverless Agent — Earthquake Monitoring
 
-A sample that demonstrates the experimental [MCP Triggers & Events extension](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/) webhook
-delivery mode, by using MCP events to wake a serverless [Strands](https://strandsagents.com)
-agent.
+A sample that demonstrates the webhook delivery mode of the [MCP Events extension (SEP-3415)](https://modelcontextprotocol.io/seps/3415-events-extension.md),
+by using MCP events to wake a serverless [Strands](https://strandsagents.com)
+agent. The MCP servers and client are built on the draft TypeScript SDK support for
+SEP-3415 ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)).
 
 ![Screenshot of sample app home page.](/screenshots/Screenshot-Home-Page.png)
 
@@ -56,7 +57,12 @@ for LLM analysis and persisting conversation state to S3.
 
 Each delivery is a signed HTTP POST (Standard Webhooks HMAC-SHA256) with an
 `X-MCP-Subscription-Id` header that the receiver uses to look up the correct
-per-subscription secret and route the event to the right customer.
+per-subscription secret and route the event to the right customer. The MCP
+SDK does the signing and delivery: each server registers its event type as
+emit-only, calls `emit()` for each event, and waits for the SDK to finish
+delivering before its Lambda invocation returns. Besides events, the servers
+POST `gap` and `terminated` control envelopes, which the receiver forwards to
+the agent like events.
 
 When the Strands agent handler is invoked with a webhook event, it goes through the following steps:
 1. It translates the MCP server's subscription ID in the event to the application's customer ID.
@@ -77,9 +83,17 @@ When the Strands agent handler is invoked with a webhook event, it goes through 
 
 The Subscription Manager is the MCP client's subscription lifecycle owner. It
 calls `events/subscribe` on both servers per customer — supplying filter
-parameters (magnitude, region, depth) for the earthquake feed, an interval
-for the briefing trigger, and a client-generated `whsec_` signing secret for
-each subscription.
+arguments (magnitude, region, depth) for the earthquake feed, an interval
+for the briefing trigger, a per-customer callback URL, and a client-generated
+`whsec_` signing secret for each subscription.
+
+Before a server creates a subscription it verifies that the callback endpoint
+wants the deliveries: it POSTs a signed challenge, and the endpoint must echo
+it back. That challenge arrives while `events/subscribe` is still in flight,
+before the Subscription Manager has stored the new subscription. So the
+Subscription Manager first registers the secret as pending for the customer
+in the Data API, and the Webhook Receiver echoes the challenge only if one of
+the customer's pending secrets verifies its signature.
 
 The MCP servers' subscriptions also require periodic refreshing or they expire
 (using TTLs on subscription records in DynamODB). The client's Subscription Manager
@@ -128,11 +142,11 @@ which completes with no second password prompt.
 See [DEVELOPMENT.md](DEVELOPMENT.md) for prerequisites, install, build, lint,
 test, deploy, and usage instructions.
 
-## MCP Events design coverage
+## MCP Events coverage
 
 See [MCP-EVENTS-COVERAGE.md](MCP-EVENTS-COVERAGE.md) for a detailed breakdown
-of which parts of the
-[MCP Events design sketch](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/pja/design-sketch/docs/design-sketch-proposal.md)
+of which parts of
+[SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension.md)
 are implemented in this project.
 
 ## License

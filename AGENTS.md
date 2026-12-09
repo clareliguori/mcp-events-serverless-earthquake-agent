@@ -5,12 +5,15 @@ Instructions for Kiro (and other agents) to navigate and contribute to the
 
 ## What this project is
 
-A demo of the experimental **MCP Events extension** (webhook delivery mode) that
-wakes a **serverless Strands agent** for multi-customer earthquake monitoring.
+A demo of the **MCP Events extension**
+([SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension.md),
+webhook delivery mode) that wakes a **serverless Strands agent** for
+multi-customer earthquake monitoring.
 Two MCP servers deliver signed webhooks that wake a Lambda-hosted agent; the
 agent's conversation history is its accumulator, and it emits per-customer
 briefing reports. Full prose lives in `README.md`; the design, requirements, and
 task breakdown live in `.kiro/specs/mcp-events-serverless-agent/`.
+`MCP-EVENTS-COVERAGE.md` maps the implementation to the SEP section by section.
 
 **The code is the source of truth.** The spec under `.kiro/specs` predates some
 of the implementation and is out of date in places (see
@@ -22,21 +25,21 @@ Verify against the code before relying on the spec.
 TypeScript ESM (NodeNext) monorepo, npm workspaces, Node >= 20. Each package has
 its own `tsconfig.json` (composite project references) and `src/`.
 
-| Path                                | What lives here                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/shared/src`               | `models.ts` (data models), `validation.ts` (zod schemas), `constants.ts`, `crypto.ts` (KMS encrypt/decrypt of the webhook secret), `webhooks.ts` (Standard Webhooks), `secret.ts` (`whsec_` generation/format). Barrel: `index.ts`.                                                                                                   |
-| `packages/mcp-server-core/src`      | Shared MCP server machinery: `clients.ts` (AWS SDK singletons + test seams), `env.ts`, `subscription-store.ts`, `webhook-delivery.ts` (signed POST + retry), `mcp-transport.ts` (JSON-RPC `events/*`), `dispatch.ts` (dual-trigger Lambda dispatch).                                                                                  |
-| `packages/usgs-server/src`          | MCP Server 1: `poller.ts` (USGS fetch + cursor dedup), `filter.ts` (per-subscription filtering), `handler.ts`.                                                                                                                                                                                                                        |
-| `packages/scheduler-server/src`     | MCP Server 2: `handler.ts` (interval-based schedule check + manual trigger).                                                                                                                                                                                                                                                            |
-| `packages/webhook-receiver/src`     | `signature.ts` (HMAC verify + replay window), `handler.ts` (verify → SQS).                                                                                                                                                                                                                                                            |
-| `packages/agent/src`                | The Strands agent: `router.ts` (SQS → subscription → customer), `config.ts` (load `CustomerConfig` from Data API), `lock.ts` (DynamoDB distributed lock), `accumulate.ts` (earthquake → conversation), `briefing.ts` (`save_report` tool), `recovery.ts` (corrupt-session archive), `sigv4.ts` (signed Data API calls), `handler.ts`. |
-| `packages/subscription-manager/src` | `register.ts` (DynamoDB Stream → subscribe on both servers), `refresh.ts` (EventBridge → refresh/rotate), `secret.ts`, `handler.ts` (dual trigger).                                                                                                                                                                                   |
-| `packages/data-api/src`             | `handler.ts` + `router.ts` + `auth.ts` (dual auth) + `routes/{config,subscriptions,reports,trigger,session}.ts`.                                                                                                                                                                                                                      |
-| `packages/webapp/src`               | SvelteKit SPA. `lib/auth` (Cognito PKCE), `lib/api/client.ts`, `lib/{config,reports,conversation}`, `lib/components/ui` (shadcn-svelte), `routes/{config,reports,conversation}`.                                                                                                                                                      |
-| `packages/webapp-auth-edge/src`     | CloudFront viewer-request Lambda@Edge Cognito auth gate for the webapp distribution: `handler.ts` (the gate), `oauth.ts` (PKCE authorize + code exchange), `cookies.ts`, `config.ts` (SSM-backed runtime config, since Lambda@Edge has no env vars).                                                                                   |
-| `packages/cdk/bin/app.ts`           | Instantiates the twelve stacks and wires their dependencies.                                                                                                                                                                                                                                                                            |
-| `packages/cdk/lib`                  | One file per stack + `mcp-server-construct.ts` (shared by the two MCP server stacks), `shared-props.ts` (domain config), `dns-regional-stack.ts`, `dns-us-east-1-stack.ts`, `webapp-auth-edge-stack.ts` (also pinned to us-east-1).                                                                                                    |
-| `packages/integration-tests/src`    | Black-box e2e against a deployed stack (`harness.ts`, `config.ts`, `e2e.test.ts`). See its `README.md`.                                                                                                                                                                                                                               |
+| Path                                | What lives here                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/shared/src`               | `models.ts` (data models), `validation.ts` (zod schemas), `constants.ts`, `crypto.ts` (KMS encrypt/decrypt of the webhook secret), `webhooks.ts` (Standard Webhooks), `secret.ts` (`whsec_` generation/format). Barrel: `index.ts`.                                                                                                                                                                 |
+| `packages/mcp-server-core/src`      | Shared machinery for running the SDK Events extension on Lambda: `clients.ts` (AWS SDK singletons + test seams), `env.ts`, `dynamo-subscription-store.ts` (the SDK `WebhookSubscriptionStore` on DynamoDB, plus `lastDeliveredAt`), `delivery.ts` (`DeliveryRecorder` sender wrapper, retry delays, `settleDeliveries`), `mcp-lambda-adapter.ts` (API Gateway ↔ `createMcpHandler`, IAM principal). |
+| `packages/usgs-server/src`          | MCP Server 1: `poller.ts` (USGS fetch + cursor dedup), `filter.ts` (per-subscription filtering, the event type's `match`), `handler.ts` (`createUsgsServer`: emit-only `earthquake.detected`).                                                                                                                                                                                                      |
+| `packages/scheduler-server/src`     | MCP Server 2: `handler.ts` (`createSchedulerServer`: emit-only `briefing.trigger`, interval-based schedule check + manual trigger).                                                                                                                                                                                                                                                                 |
+| `packages/webhook-receiver/src`     | `signature.ts` (HMAC verify + replay window), `handler.ts` (verification handshake, verify → SQS, forwards `gap`/`terminated`).                                                                                                                                                                                                                                                                     |
+| `packages/agent/src`                | The Strands agent: `router.ts` (SQS → subscription → customer), `config.ts` (load `CustomerConfig` from Data API), `lock.ts` (DynamoDB distributed lock), `accumulate.ts` (earthquake → conversation), `briefing.ts` (`save_report` tool), `recovery.ts` (corrupt-session archive), `sigv4.ts` (signed Data API calls), `handler.ts`.                                                               |
+| `packages/subscription-manager/src` | `register.ts` (DynamoDB Stream → subscribe on both servers), `refresh.ts` (EventBridge → refresh/rotate), `mcp-client.ts` (SEP-3415 `events/subscribe`/`unsubscribe` through the SDK client), `pending-secrets.ts` (pending secrets for verification, per-customer callback URL), `secret.ts`, `handler.ts` (dual trigger), `wire.test.ts` (in-process client ↔ servers ↔ receiver test).           |
+| `packages/data-api/src`             | `handler.ts` + `router.ts` + `auth.ts` (dual auth) + `routes/{config,subscriptions,pending-secrets,reports,trigger,session}.ts`.                                                                                                                                                                                                                                                                    |
+| `packages/webapp/src`               | SvelteKit SPA. `lib/auth` (Cognito PKCE), `lib/api/client.ts`, `lib/{config,reports,conversation}`, `lib/components/ui` (shadcn-svelte), `routes/{config,reports,conversation}`.                                                                                                                                                                                                                    |
+| `packages/webapp-auth-edge/src`     | CloudFront viewer-request Lambda@Edge Cognito auth gate for the webapp distribution: `handler.ts` (the gate), `oauth.ts` (PKCE authorize + code exchange), `cookies.ts`, `config.ts` (SSM-backed runtime config, since Lambda@Edge has no env vars).                                                                                                                                                |
+| `packages/cdk/bin/app.ts`           | Instantiates the twelve stacks and wires their dependencies.                                                                                                                                                                                                                                                                                                                                        |
+| `packages/cdk/lib`                  | One file per stack + `mcp-server-construct.ts` (shared by the two MCP server stacks), `shared-props.ts` (domain config), `dns-regional-stack.ts`, `dns-us-east-1-stack.ts`, `webapp-auth-edge-stack.ts` (also pinned to us-east-1).                                                                                                                                                                 |
+| `packages/integration-tests/src`    | Black-box e2e against a deployed stack (`harness.ts`, `config.ts`, `e2e.test.ts`). See its `README.md`.                                                                                                                                                                                                                                                                                             |
 
 ## Standard development workflow
 
@@ -306,12 +309,16 @@ it runs as part of `npm test`.
   identifiers with `_`.
 - Do not edit generated artifacts: `**/dist`, `**/*.tsbuildinfo`,
   `packages/cdk/cdk.out`, `packages/webapp/.svelte-kit`.
-- **Vendored MCP SDK**: `@modelcontextprotocol/server` and
-  `@modelcontextprotocol/core` are installed from tarballs in `vendor/`,
-  built from a [fork](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-bufferemits-and-examples)
-  that adds serverless support (`WebhookSubscriptionStore`, `serverless`
-  mode, `flush()`). After updating the fork, regenerate tarballs with
-  `pnpm pack` (see README Install section) and run `npm install`.
+- **Vendored MCP SDK**: `@modelcontextprotocol/server`, `/client` and `/core`
+  are installed from tarballs in `vendor/`, built from the draft SEP-3415
+  branch of [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)
+  plus one commit ([`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
+  on the fork) adding `EventsExtension.settled()` and the
+  `webhookRetryDelaysMs` option. A root `overrides` entry pins every package to
+  the vendored core. Regenerate the tarballs as `DEVELOPMENT.md` (Install)
+  describes, then run `npm install`. The Events APIs live on the `ext/events`
+  subpaths (`@modelcontextprotocol/server/ext/events`, `.../client/ext/events`,
+  `.../core/ext/events`), not the package roots.
 
 ## AWS guidance
 
@@ -378,6 +385,47 @@ it runs as part of `npm test`.
 
   Reserved paths on the site are `/_auth/callback` and `/_auth/logout`; the gate
   answers those itself and they never reach the origin.
+
+- **MCP Events runs on protocol revision 2026-07-28, webhook mode only.** Both
+  servers serve MCP through the SDK's `createMcpHandler` (`legacy: 'reject'`,
+  `responseMode: 'json'`) behind API Gateway, and register their event type
+  `emitOnly` with `delivery: { poll: false, push: false }`: poll would read a
+  per-instance emit buffer, and API Gateway cannot hold a push stream. Things
+  that are load-bearing:
+
+  1. **Every path that emits awaits `settleDeliveries(events)`** before the
+     invocation returns. `emit()` resolves before delivery; the SDK delivers
+     and retries off the caller's path, and Lambda freezes the instance once
+     the handler returns. `settled()` and `webhookRetryDelaysMs` (1 s, 2 s) are
+     the vendored-SDK additions that make this work. Keep the retry total plus
+     the sender's 5 s timeout per attempt well inside the servers' 60 s
+     Lambda timeout.
+  2. **The webhook principal is the caller's IAM role ARN**, with the STS
+     session name stripped (`iamPrincipalOf`), because the principal is part
+     of every subscription's key. Changing how it is derived re-keys every
+     subscription.
+  3. **Endpoint verification needs pending secrets.** The SDK POSTs a signed
+     `verification` challenge before creating a subscription, while
+     `events/subscribe` is still in flight. The Subscription Manager therefore
+     registers each secret as pending (`POST /backend/customers/{id}/pending-secrets`)
+     around every subscribe (`withPendingSecret`), and the callback URL is per
+     customer (`/webhook/{customerId}`) so the receiver knows whose pending
+     secrets to try. The receiver tries the subscription id's stored secret
+     first (a lapsed subscription being re-created). Any new subscribe path
+     must go through `withPendingSecret`, or the subscribe fails with
+     `CallbackEndpointError` (`-32027`, `challenge_failed`).
+  4. **The DynamoDB store writes with `UpdateItem`**, so the scheduler's
+     `lastDeliveredAt` on the same item survives the SDK's `put` on refresh. It
+     skips pre-SEP items (no `principal`); they age out through the table TTL.
+  5. **Expect a `gap` envelope after each cold start.** An instance that first
+     delivers to a subscription created before it started cannot know whether
+     its predecessor dropped events, so the SDK follows the first acknowledged
+     delivery with a `gap`. The receiver forwards it and the agent logs it at
+     INFO; it is not an error.
+  6. The receiver answers **503** (retryable) for an unknown subscription id,
+     per SEP-3415, and deduplicates SQS messages on `webhook-id` (unique per
+     message, stable across retries), not `eventId` (shared by every
+     subscription the event matches).
 
 - **Webhook secret handling** (Requirement 17.9): the **Data API** Lambda is the
   only client-side encryptor/decryptor of its Subscriptions table secret — it
@@ -461,8 +509,9 @@ it runs as part of `npm test`.
   (`register.ts` `deregisterCustomer`) calls `events/unsubscribe` for each
   active subscription and marks the Data API record `expired`. The SDK resolves
   unsubscribe from the same key subscribe derived —
-  `(principal, delivery.url, name, params)`, params canonicalized — and does not
-  accept the subscription id, so the params must be rebuilt *exactly* from the
+  `(principal, delivery.url, name, arguments)`, arguments canonicalized — and
+  does not accept the subscription id, so the arguments must be rebuilt
+  *exactly* from the
   stored record (`filterParams` -> USGS `inputSchema` with undefined fields
   dropped, `schedule` -> `{ intervalHours }`, plus `customerId`). If you change
   what `events/subscribe` sends, change `unsubscribeTargetFor` with it;
@@ -500,8 +549,9 @@ it runs as part of `npm test`.
   cron-string `schedule` from before the interval migration) failed Data API
   validation with a 400 on every refresh; since `upsertSubscriptionRecord` only
   falls back to POST-create on a **404**, the refresh wedged permanently and the
-  Webhook Receiver 401'd every delivery for the id the MCP server was actually
-  using. Schema changes to `webhookSubscriptionSchema` need a migration or a
+  Webhook Receiver rejected every delivery for the id the MCP server was
+  actually using (then a 401; an unknown id now gets a retryable 503, and the
+  MCP server logs the abandoned delivery at ERROR). Schema changes to `webhookSubscriptionSchema` need a migration or a
   deliberate heal path for existing rows.
 
 ## Monitoring gotchas
@@ -545,6 +595,12 @@ it runs as part of `npm test`.
 
 The spec (`.kiro/specs/.../{design,requirements,tasks}.md`) is out of date here;
 trust the code:
+
+- The spec follows the older MCP Events design sketch. The code follows
+  [SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension.md):
+  `arguments` (not `params`), `ttlMs`/`refreshBefore`, protocol 2026-07-28,
+  endpoint verification, `gap`/`terminated` control envelopes, and the
+  `-32023`..`-32027` error codes. `MCP-EVENTS-COVERAGE.md` is the current map.
 
 - A `packages/mcp-server-core` package exists that the design's component list
   does not mention; both MCP servers are built on it.

@@ -14,10 +14,17 @@
     "@aws-sdk/util-dynamodb": "3.996.2",
     "@aws/run-mcp-servers-with-aws-lambda": "*",
     "@mcp-events/shared": "0.0.1",
-    "@modelcontextprotocol/sdk": "*",
+    "@modelcontextprotocol/client": "*",
+    "@modelcontextprotocol/core": "*",
     "zod": "*"
   },
   "devDependencies": {
-    "@types/aws-lambda": "8.10.147"
+    "@aws-sdk/client-sqs": "3.1056.0",
+    "@mcp-events/mcp-server-core": "0.0.1",
+    "@mcp-events/scheduler-server": "0.0.1",
+    "@mcp-events/usgs-server": "0.0.1",
+    "@mcp-events/webhook-receiver": "0.0.1",
+    "@types/aws-lambda": "8.10.147",
+    "aws-sdk-client-mock": "4.1.0"
   }
 }

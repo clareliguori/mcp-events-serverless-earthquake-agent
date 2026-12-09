@@ -44,8 +44,7 @@
  * implementations; production code never calls {@link setRefreshDependenciesForTesting}.
  */
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientWithSigV4Transport } from "@aws/run-mcp-servers-with-aws-lambda";
+import { createSigV4Fetch } from "@aws/run-mcp-servers-with-aws-lambda";
 import type {
   CustomerConfig,
   SubscribeParams,
@@ -59,8 +58,10 @@ import {
   EVENT_NAME_EARTHQUAKE_DETECTED,
   SUBSCRIPTION_REFRESH_THRESHOLD_SECONDS,
   generateWebhookSecret,
-  subscribeResultSchema,
 } from "@mcp-events/shared";
+
+import { subscribeWebhook, toSubscribeResult } from "./mcp-client.js";
+import { webhookCallbackUrl, withPendingSecret } from "./pending-secrets.js";
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -259,8 +260,8 @@ export interface RefreshDependencies {
    * new `subscriptionId` was returned, a superseding record is created (POST).
    */
   upsertSubscriptionRecord: (record: SubscriptionRecord) => Promise<void>;
-  /** Resolve the webhook callback URL for newly-created (missing) subscriptions. */
-  resolveCallbackUrl: () => string;
+  /** Resolve a customer's webhook callback URL (`/webhook/{customerId}`). */
+  resolveCallbackUrl: (customerId: string) => string;
 }
 
 let dependencies: RefreshDependencies | undefined;
@@ -383,7 +384,7 @@ async function refreshOne(
 
   const result = await deps.subscribeOnServer({
     server,
-    callbackUrl: deps.resolveCallbackUrl(),
+    callbackUrl: deps.resolveCallbackUrl(customer.config.customerId),
     secret,
     customerId: customer.config.customerId,
     inputSchema: buildInputSchema(server, customer.config),
@@ -423,7 +424,7 @@ async function recreateMissing(
   options: Required<Pick<RefreshOptions, "ttlSeconds">> & { now: Date },
 ): Promise<SubscriptionRefreshOutcome> {
   const secret = generateWebhookSecret();
-  const callbackUrl = deps.resolveCallbackUrl();
+  const callbackUrl = deps.resolveCallbackUrl(customer.config.customerId);
 
   const result = await deps.subscribeOnServer({
     server,
@@ -657,7 +658,7 @@ export function createDefaultRefreshDependencies(): RefreshDependencies {
     listActiveCustomers: defaultListActiveCustomers,
     subscribeOnServer: defaultSubscribeOnServer,
     upsertSubscriptionRecord: defaultUpsertSubscriptionRecord,
-    resolveCallbackUrl: () => `${requireEnv("WEBHOOK_URL").replace(/\/+$/, "")}/webhook`,
+    resolveCallbackUrl: webhookCallbackUrl,
   };
 }
 
@@ -773,47 +774,32 @@ function safeJson(text: string): unknown {
 }
 
 /**
- * Call MCP `events/subscribe` on the appropriate server via SigV4 over the MCP
- * HTTP transport, returning the `{ subscriptionId, expiresAt }` result.
+ * Call SEP-3415 `events/subscribe` on the appropriate server through the MCP
+ * SDK client, SigV4-signed, with the secret registered as pending for the
+ * customer while the call is in flight (the server verifies the endpoint
+ * before creating a subscription, which a lapsed refresh does). Returns the
+ * `{ subscriptionId, expiresAt }` result.
  */
 const defaultSubscribeOnServer: RefreshDependencies["subscribeOnServer"] =
   async (inputs) => {
-    const url = mcpUrlForServer(inputs.server);
-    const transport = new StreamableHTTPClientWithSigV4Transport(new URL(url), {
+    const signedFetch = createSigV4Fetch({
       service: "execute-api",
       region: signingRegion(),
     });
-    const client = new Client(
-      { name: "subscription-manager", version: "1.0.0" },
-      { capabilities: {} },
-    );
-    await client.connect(transport);
-    try {
-      // Map to the MCP Events protocol wire format expected by the SDK's
-      // McpServer (events/subscribe).
-      const wireParams = {
-        name: inputs.server.eventName,
-        delivery: {
-          mode: "webhook" as const,
+    const result = await withPendingSecret(inputs.customerId, inputs.secret, () =>
+      subscribeWebhook(
+        mcpUrlForServer(inputs.server),
+        {
+          name: inputs.server.eventName,
+          arguments: { ...(inputs.inputSchema ?? {}), customerId: inputs.customerId },
           url: inputs.callbackUrl,
           secret: inputs.secret,
+          ttlMs: inputs.ttlSeconds * 1000,
         },
-        params: {
-          ...(inputs.inputSchema ?? {}),
-          customerId: inputs.customerId,
-        },
-      };
-      const result = await client.request(
-        {
-          method: "events/subscribe",
-          params: wireParams,
-        },
-        subscribeResultSchema,
-      );
-      return result;
-    } finally {
-      await client.close();
-    }
+        signedFetch,
+      ),
+    );
+    return toSubscribeResult(result);
   };
 
 /**

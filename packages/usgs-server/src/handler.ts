@@ -1,110 +1,62 @@
 /**
- * MCP Server 1 (USGS Earthquake Feed) Lambda handler — fully migrated to the
- * SDK's McpServer for protocol handling (events/subscribe, list, unsubscribe)
- * with our DynamoDBWebhookSubscriptionStore. Webhook delivery during the poll
- * cycle uses the store directly + SDK's webhook signing for Lambda-safe awaitable
- * delivery.
+ * MCP Server 1 (USGS Earthquake Feed) Lambda handler, built on the MCP SDK's
+ * Events extension (SEP-3415).
+ *
+ * `earthquake.detected` is an emit-only event type offered for webhook
+ * delivery only. The SDK serves `events/list`, `events/subscribe` (including
+ * the endpoint verification handshake) and `events/unsubscribe`, keeps webhook
+ * subscriptions in the DynamoDB store, and signs and delivers each emitted
+ * earthquake to every subscription whose arguments `match` it.
  *
  * Dual-triggered:
- * 1. EventBridge (every 5 min) — poll USGS, detect new earthquakes, deliver
- *    matching events as signed webhooks to subscriptions from the store.
- * 2. API Gateway — MCP protocol (via SDK McpServer transport).
+ * 1. EventBridge (every 5 min): poll USGS, detect new earthquakes, `emit()`
+ *    each one, and wait for the deliveries to settle before committing the
+ *    dedup cursor and returning.
+ * 2. API Gateway: the MCP protocol (via the SDK's HTTP handler), plus the
+ *    `POST /emit-test-event` route the integration tests use.
  */
 
 import type { EarthquakeDetectedData, SubscriptionParams } from "@mcp-events/shared";
-import { EVENT_NAME_EARTHQUAKE_DETECTED } from "@mcp-events/shared";
-import { McpServer } from "@modelcontextprotocol/server";
-import * as z from "zod";
 import {
+  EVENT_NAME_EARTHQUAKE_DETECTED,
+  earthquakeDetectedDataSchema,
+  regionSchema,
+} from "@mcp-events/shared";
+import type { AppSubscriptionStore } from "@mcp-events/mcp-server-core";
+import {
+  DeliveryRecorder,
   DynamoDBWebhookSubscriptionStore,
+  WEBHOOK_RETRY_DELAYS_MS,
   createMcpLambdaHandler,
-  deliverWebhookToSubscription,
   getFetchImpl,
+  logEventsError,
+  principalOf,
+  settleDeliveries,
 } from "@mcp-events/mcp-server-core";
+import { McpServer } from "@modelcontextprotocol/server";
+import type { EmitOnlyEventHandle } from "@modelcontextprotocol/server/ext/events";
+import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
+import * as z from "zod";
 
 import { matchesFilter } from "./filter.js";
-import {
-  type FetchLike as PollerFetchLike,
-  commitCursor,
-  detectNewEarthquakes,
-} from "./poller.js";
+import { commitCursor, detectNewEarthquakes } from "./poller.js";
 
-// ---------------------------------------------------------------------------
-// Re-exports preserved for the existing test surface
-// ---------------------------------------------------------------------------
+/** How long a granted webhook subscription lives without a refresh. */
+export const WEBHOOK_TTL_MS = 2 * 60 * 60 * 1000;
 
-export {
-} from "@mcp-events/mcp-server-core";
-
-// ---------------------------------------------------------------------------
-// MCP Server (SDK) — module-level instance with subscription store
-// ---------------------------------------------------------------------------
-
-const subscriptionStore = new DynamoDBWebhookSubscriptionStore();
-
-const server = new McpServer(
-  { name: "usgs-earthquake-feed", version: "1.0.0" },
-  {
-    events: {
-      serverless: true,
-      webhook: {
-        ttlMs: 2 * 60 * 60 * 1000,
-        subscriptionStore,
-        getPrincipal: (ctx) => ctx.http?.authInfo?.clientId ?? ctx.sessionId ?? "lambda",
-      },
-    },
-  },
-);
-
-server.registerEvent("earthquake.detected", {
-  description:
-    "Emitted when a new earthquake is detected matching subscription filters",
-  inputSchema: z.object({
-    minMagnitude: z.number().optional().describe("Only deliver earthquakes >= this magnitude"),
-    region: z.string().optional().describe("Geographic region filter"),
-    maxDepthKm: z.number().optional().describe("Only deliver earthquakes shallower than this depth (km)"),
-    customerId: z.string().optional().describe("Customer ID for routing"),
-  }),
-  emitOnly: true,
-  matches: (params, data) => {
-    return matchesFilter(data as unknown as EarthquakeDetectedData, params as SubscriptionParams);
-  },
+/**
+ * Subscription arguments for `earthquake.detected`. The filters narrow what a
+ * subscription receives; `customerId` identifies the subscribing customer, as
+ * the single IAM principal (the Subscription Manager) subscribes on behalf of
+ * every customer. Optional fields evolve additively (SEP-3415 schema evolution).
+ */
+export const earthquakeArgumentsSchema = z.object({
+  minMagnitude: z.number().optional().describe("Only deliver earthquakes >= this magnitude"),
+  region: regionSchema.optional().describe("Geographic region filter"),
+  maxDepthKm: z.number().optional().describe("Only deliver earthquakes shallower than this depth (km)"),
+  customerId: z.string().optional().describe("Customer the subscription delivers for"),
 });
-
-const mcpHandler = createMcpLambdaHandler(server);
-
-// ---------------------------------------------------------------------------
-// Event type constant (preserved for tests)
-// ---------------------------------------------------------------------------
-
-export const EARTHQUAKE_EVENT_TYPE = {
-  name: EVENT_NAME_EARTHQUAKE_DETECTED,
-  description:
-    "Emitted when a new earthquake is detected matching subscription filters",
-  inputSchema: {
-    type: "object",
-    properties: {
-      minMagnitude: {
-        type: "number",
-        description: "Only deliver earthquakes >= this magnitude",
-      },
-      region: {
-        type: "string",
-        description:
-          "Geographic region filter (pacific, americas, europe, asia, africa)",
-      },
-      maxDepthKm: {
-        type: "number",
-        description: "Only deliver earthquakes shallower than this depth (km)",
-      },
-    },
-  },
-} as const;
-
-// ---------------------------------------------------------------------------
-// Poll cycle orchestration (EventBridge trigger)
-// ---------------------------------------------------------------------------
 
 export interface PollSummary {
   newEarthquakes: number;
@@ -113,106 +65,148 @@ export interface PollSummary {
   failed: number;
 }
 
-export async function runPollCycle(
-  now: Date = new Date(),
-): Promise<PollSummary> {
-  const detection = await detectNewEarthquakes({
-    fetchImpl: getFetchImpl() as unknown as PollerFetchLike,
-  });
-
-  const subscriptions = await subscriptionStore.listByEvent(EVENT_NAME_EARTHQUAKE_DETECTED);
-  const nowMs = now.getTime();
-  const active = subscriptions.filter((s) => s.expiresAt > nowMs);
-
-  console.log("Poll cycle", {
-    newEarthquakes: detection.newEarthquakes.length,
-    totalSubscriptions: subscriptions.length,
-    activeSubscriptions: active.length,
-  });
-
-  let deliveries = 0;
-  let delivered = 0;
-  let failed = 0;
-
-  for (const earthquake of detection.newEarthquakes) {
-    for (const sub of active) {
-      if (!matchesFilter(earthquake, sub.params as SubscriptionParams)) continue;
-      deliveries += 1;
-      const ok = await deliverWebhookToSubscription(
-        sub,
-        EVENT_NAME_EARTHQUAKE_DETECTED,
-        earthquake as unknown as Record<string, unknown>,
-        earthquake.earthquakeId,
-      );
-      if (ok) {
-        delivered += 1;
-        console.log("Delivered earthquake", { earthquakeId: earthquake.earthquakeId, subscriptionId: sub.id });
-      } else {
-        failed += 1;
-        console.error("Failed to deliver earthquake", { earthquakeId: earthquake.earthquakeId, subscriptionId: sub.id });
-      }
-    }
-  }
-
-  if (detection.newEarthquakes.length > 0) {
-    console.log("Poll cycle complete", { deliveries, delivered, failed });
-  }
-
-  await commitCursor({
-    previous: detection.cursor,
-    newlySeenIds: detection.newEarthquakes.map((q) => q.earthquakeId),
-    pollAt: now.toISOString(),
-  });
-
-  return { newEarthquakes: detection.newEarthquakes.length, deliveries, delivered, failed };
+/** What one USGS server instance exposes: its Lambda entry point and the two paths it runs. */
+export interface UsgsServer {
+  events: EventsExtension;
+  handler: (event: unknown) => Promise<APIGatewayProxyResult | void>;
+  runPollCycle(now?: Date): Promise<PollSummary>;
 }
 
-// ---------------------------------------------------------------------------
-// Test emit endpoint (POST /emit-test-event)
-// ---------------------------------------------------------------------------
+/** Wire the server around a store and a delivery recorder (injectable for tests). */
+export function createUsgsServer(
+  options: {
+    store?: AppSubscriptionStore;
+    recorder?: DeliveryRecorder;
+  } = {},
+): UsgsServer {
+  const store = options.store ?? new DynamoDBWebhookSubscriptionStore();
+  const recorder = options.recorder ?? new DeliveryRecorder();
+
+  const events = new EventsExtension({
+    webhookTtlMs: WEBHOOK_TTL_MS,
+    webhookSender: recorder.sender,
+    webhookStore: store,
+    webhookRetryDelaysMs: WEBHOOK_RETRY_DELAYS_MS,
+    getPrincipal: principalOf,
+    onerror: logEventsError,
+  });
+
+  const earthquakes: EmitOnlyEventHandle<EarthquakeDetectedData> = events.registerEvent(
+    EVENT_NAME_EARTHQUAKE_DETECTED,
+    {
+      description:
+        "Emitted when a new earthquake is detected matching subscription filters",
+      emitOnly: true,
+      inputSchema: earthquakeArgumentsSchema,
+      payloadSchema: earthquakeDetectedDataSchema,
+      // Poll would read a per-instance buffer and push needs a held-open stream;
+      // neither works on Lambda behind API Gateway, so webhook is the only mode.
+      delivery: { poll: false, push: false },
+      match: (_ctx, event, args) =>
+        matchesFilter(event.data, args as SubscriptionParams),
+    },
+  );
+
+  const mcpHandler = createMcpLambdaHandler(
+    () =>
+      new McpServer(
+        { name: "usgs-earthquake-feed", version: "1.0.0" },
+        { extensions: [events] },
+      ),
+  );
+
+  /** Emit each earthquake, wait for delivery, and count the outcomes. */
+  async function emitAll(
+    quakes: EarthquakeDetectedData[],
+  ): Promise<Omit<PollSummary, "newEarthquakes">> {
+    for (const quake of quakes) {
+      await earthquakes.emit({
+        // The USGS id is the upstream's stable id (SEP-3415: use it as eventId).
+        eventId: quake.earthquakeId,
+        timestamp: quake.time,
+        data: quake,
+      });
+    }
+    await settleDeliveries(events);
+    let deliveries = 0;
+    let delivered = 0;
+    for (const quake of quakes) {
+      const attempted = recorder.attempted(quake.earthquakeId).size;
+      const acknowledged = recorder.acknowledged(quake.earthquakeId).size;
+      deliveries += attempted;
+      delivered += acknowledged;
+      if (attempted > 0) {
+        console.log("Delivered earthquake", {
+          earthquakeId: quake.earthquakeId,
+          subscriptions: attempted,
+          acknowledged,
+        });
+      }
+    }
+    recorder.forget(quakes.map((q) => q.earthquakeId));
+    return { deliveries, delivered, failed: deliveries - delivered };
+  }
+
+  async function runPollCycle(now: Date = new Date()): Promise<PollSummary> {
+    const detection = await detectNewEarthquakes({
+      fetchImpl: getFetchImpl(),
+    });
+    const counts = await emitAll(detection.newEarthquakes);
+    console.log("Poll cycle", {
+      newEarthquakes: detection.newEarthquakes.length,
+      ...counts,
+    });
+    // An earthquake whose delivery failed is not polled again: the SDK already
+    // retried it, and the receiver deduplicates, so the cursor moves on.
+    await commitCursor({
+      previous: detection.cursor,
+      newlySeenIds: detection.newEarthquakes.map((q) => q.earthquakeId),
+      pollAt: now.toISOString(),
+    });
+    return { newEarthquakes: detection.newEarthquakes.length, ...counts };
+  }
+
+  async function handleEmitTest(
+    event: APIGatewayProxyEvent,
+  ): Promise<APIGatewayProxyResult> {
+    if (event.httpMethod.toUpperCase() !== "POST") {
+      return json(405, { error: "POST only" });
+    }
+    let body: { earthquake?: unknown };
+    try {
+      body = JSON.parse(event.body ?? "{}") as { earthquake?: unknown };
+    } catch {
+      return json(400, { error: "body must be JSON" });
+    }
+    const parsed = earthquakeDetectedDataSchema.safeParse(body.earthquake);
+    if (!parsed.success) {
+      return json(400, { error: "earthquake required" });
+    }
+    const counts = await emitAll([parsed.data]);
+    return json(200, { delivered: counts.delivered > 0, count: counts.delivered });
+  }
+
+  const handler = async (
+    event: unknown,
+  ): Promise<APIGatewayProxyResult | void> => {
+    if (isApiGatewayEvent(event)) {
+      if ((event.path || "").includes("/emit-test-event")) {
+        return handleEmitTest(event);
+      }
+      return mcpHandler(event);
+    }
+    // EventBridge scheduled tick: run the poll cycle.
+    await runPollCycle();
+  };
+
+  return { events, handler, runPollCycle };
+}
 
 const JSON_HEADERS = { "Content-Type": "application/json" } as const;
 
-function isEmitTestRequest(event: APIGatewayProxyEvent): boolean {
-  return (event.path || "").includes("/emit-test-event");
+function json(statusCode: number, body: unknown): APIGatewayProxyResult {
+  return { statusCode, headers: JSON_HEADERS, body: JSON.stringify(body) };
 }
-
-async function handleEmitTest(
-  event: APIGatewayProxyEvent,
-): Promise<APIGatewayProxyResult> {
-  if (event.httpMethod.toUpperCase() !== "POST") {
-    return { statusCode: 405, headers: JSON_HEADERS, body: JSON.stringify({ error: "POST only" }) };
-  }
-  const body = JSON.parse(event.body ?? "{}") as {
-    earthquake?: Record<string, unknown>;
-  };
-  if (!body.earthquake) {
-    return { statusCode: 400, headers: JSON_HEADERS, body: JSON.stringify({ error: "earthquake required" }) };
-  }
-
-  // Deliver to all active subscriptions for this event type.
-  const subs = await subscriptionStore.listByEvent(EVENT_NAME_EARTHQUAKE_DETECTED);
-  const nowMs = Date.now();
-  const active = subs.filter((s) => s.expiresAt > nowMs);
-
-  let delivered = 0;
-  for (const sub of active) {
-    if (!matchesFilter(body.earthquake as unknown as EarthquakeDetectedData, sub.params as SubscriptionParams)) continue;
-    const ok = await deliverWebhookToSubscription(
-      sub,
-      EVENT_NAME_EARTHQUAKE_DETECTED,
-      body.earthquake,
-      (body.earthquake.earthquakeId as string) ?? "test-event",
-    );
-    if (ok) delivered += 1;
-  }
-
-  return { statusCode: 200, headers: JSON_HEADERS, body: JSON.stringify({ delivered: delivered > 0, count: delivered }) };
-}
-
-// ---------------------------------------------------------------------------
-// Lambda entry point (dual trigger)
-// ---------------------------------------------------------------------------
 
 function isApiGatewayEvent(event: unknown): event is APIGatewayProxyEvent {
   return (
@@ -223,16 +217,13 @@ function isApiGatewayEvent(event: unknown): event is APIGatewayProxyEvent {
   );
 }
 
+/** The Lambda instance's server, created lazily so importing this module has no side effects. */
+let instance: UsgsServer | undefined;
+
+/** Lambda entry point (dual trigger). */
 export const handler = async (
   event: unknown,
 ): Promise<APIGatewayProxyResult | void> => {
-  if (isApiGatewayEvent(event)) {
-    if (isEmitTestRequest(event)) {
-      return handleEmitTest(event);
-    }
-    return mcpHandler(event);
-  }
-
-  // EventBridge scheduled tick — run the poll cycle
-  await runPollCycle();
+  instance ??= createUsgsServer();
+  return instance.handler(event);
 };

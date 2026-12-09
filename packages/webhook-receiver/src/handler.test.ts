@@ -13,7 +13,11 @@
  * - 400 when the Standard Webhooks headers are missing,
  * - 400 when the X-MCP-Subscription-Id header is missing,
  * - 401 for an invalid / mismatched signature,
- * - 401 for a replayed / expired (out-of-tolerance) timestamp.
+ * - 401 for a replayed / expired (out-of-tolerance) timestamp,
+ * - 503 for an unknown subscription id (SEP-3415 subscribe/delivery race),
+ * - SEP-3415 verification envelopes answered from the subscription's own
+ *   secret or the customer's pending secrets, and never enqueued,
+ * - `gap` / `terminated` control envelopes verified and forwarded.
  */
 
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
@@ -31,7 +35,9 @@ import {
 
 import {
   SUBSCRIPTION_ID_ATTRIBUTE,
+  callbackCustomerId,
   handler,
+  setPendingSecretsLookupForTesting,
   setSubscriptionLookupForTesting,
   type SubscriptionLookupResult,
 } from "./handler.js";
@@ -81,10 +87,11 @@ function makeEvent(opts: {
   headers: Record<string, string | undefined>;
   body?: string;
   isBase64Encoded?: boolean;
+  path?: string;
 }): APIGatewayProxyEvent {
   return {
     httpMethod: "POST",
-    path: "/webhook",
+    path: opts.path ?? "/webhook",
     headers: opts.headers,
     body: opts.body ?? PAYLOAD,
     isBase64Encoded: opts.isBase64Encoded ?? false,
@@ -117,6 +124,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setSubscriptionLookupForTesting(undefined);
+  setPendingSecretsLookupForTesting(undefined);
   delete process.env.EVENT_QUEUE_URL;
   delete process.env.DATA_API_URL;
 });
@@ -131,7 +139,10 @@ describe("webhook receiver handler", () => {
     setSubscriptionLookupForTesting(lookup);
     sqsMock.on(SendMessageCommand).resolves({ MessageId: "m-1" });
 
-    const res = await handler(makeEvent({ headers: signedHeaders(SECRET) }));
+    const headers = signedHeaders(SECRET);
+    const res = await handler(
+      makeEvent({ headers, path: `/webhook/${CUSTOMER_ID}` }),
+    );
 
     expect(res.statusCode).toBe(200);
     expect(lookup).toHaveBeenCalledWith(SUBSCRIPTION_ID);
@@ -146,18 +157,18 @@ describe("webhook receiver handler", () => {
       StringValue: SUBSCRIPTION_ID,
     });
     // FIFO: group by customer so one customer's events are serialized, and
-    // deduplicate on the event id so a re-delivery enqueues once.
+    // deduplicate on the webhook-id (per message, stable across retries) so a
+    // retried delivery enqueues once.
     expect(input.MessageGroupId).toBe(CUSTOMER_ID);
-    expect(input.MessageDeduplicationId).toBe(EVENT_ID);
+    expect(input.MessageDeduplicationId).toBe(headers["webhook-id"]);
   });
 
-  it("falls back to content-based deduplication when the body has no eventId", async () => {
+  it("falls back to content-based deduplication when the webhook-id is too long", async () => {
     setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
     sqsMock.on(SendMessageCommand).resolves({ MessageId: "m-1" });
 
-    const body = JSON.stringify({ name: "earthquake.detected", data: {} });
     const res = await handler(
-      makeEvent({ headers: signedHeaders(SECRET, undefined, body), body }),
+      makeEvent({ headers: signedHeaders(SECRET, { msgId: `msg_${"x".repeat(200)}` }) }),
     );
 
     expect(res.statusCode).toBe(200);
@@ -258,7 +269,7 @@ describe("webhook receiver handler", () => {
     expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
   });
 
-  it("returns 401 when the subscription is unknown (Data API 404)", async () => {
+  it("returns 503 when the subscription is unknown (Data API 404), so the server retries", async () => {
     const lookup = vi.fn(
       async (_id: string): Promise<SubscriptionLookupResult> => ({
         statusCode: 404,
@@ -269,7 +280,7 @@ describe("webhook receiver handler", () => {
 
     const res = await handler(makeEvent({ headers: signedHeaders(SECRET) }));
 
-    expect(res.statusCode).toBe(401);
+    expect(res.statusCode).toBe(503);
     expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
   });
 
@@ -286,5 +297,140 @@ describe("webhook receiver handler", () => {
 
     expect(res.statusCode).toBe(500);
     expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+
+  it("returns 401 when the subscription belongs to another customer than the callback path", async () => {
+    setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
+    const other = "44444444-4444-4444-8444-444444444444";
+
+    const res = await handler(
+      makeEvent({ headers: signedHeaders(SECRET), path: `/webhook/${other}` }),
+    );
+
+    expect(res.statusCode).toBe(401);
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+
+  it("returns 400 for a callback path that is not /webhook[/{customerId}]", async () => {
+    setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
+    const res = await handler(
+      makeEvent({ headers: signedHeaders(SECRET), path: "/webhook/not-a-uuid" }),
+    );
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("forwards a verified gap envelope to the queue", async () => {
+    setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
+    sqsMock.on(SendMessageCommand).resolves({ MessageId: "m-1" });
+    const body = JSON.stringify({ type: "gap", cursor: "e1.5" });
+
+    const res = await handler(
+      makeEvent({
+        headers: signedHeaders(SECRET, undefined, body),
+        body,
+        path: `/webhook/${CUSTOMER_ID}`,
+      }),
+    );
+
+    expect(res.statusCode).toBe(200);
+    const input = sqsMock.commandCalls(SendMessageCommand)[0].args[0].input;
+    expect(input.MessageBody).toBe(body);
+    expect(input.MessageGroupId).toBe(CUSTOMER_ID);
+  });
+
+  it("rejects a gap envelope with a bad signature", async () => {
+    setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
+    const body = JSON.stringify({ type: "terminated", error: { code: -32024, message: "Forbidden" } });
+
+    const res = await handler(
+      makeEvent({ headers: signedHeaders(WRONG_SECRET, undefined, body), body }),
+    );
+
+    expect(res.statusCode).toBe(401);
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+});
+
+describe("webhook receiver: SEP-3415 endpoint verification", () => {
+  const CHALLENGE = "nonce-abc123";
+  const body = JSON.stringify({ type: "verification", challenge: CHALLENGE });
+  const notFound = vi.fn(
+    async (_id: string): Promise<SubscriptionLookupResult> => ({
+      statusCode: 404,
+      body: JSON.stringify({ error: "Not Found" }),
+    }),
+  );
+
+  it("echoes the challenge when a pending secret of the path customer verifies, and enqueues nothing", async () => {
+    setSubscriptionLookupForTesting(notFound);
+    const pending = vi.fn(async (_customerId: string) => [WRONG_SECRET, SECRET]);
+    setPendingSecretsLookupForTesting(pending);
+
+    const res = await handler(
+      makeEvent({
+        headers: signedHeaders(SECRET, undefined, body),
+        body,
+        path: `/webhook/${CUSTOMER_ID}`,
+      }),
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ challenge: CHALLENGE });
+    expect(pending).toHaveBeenCalledWith(CUSTOMER_ID);
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
+  });
+
+  it("echoes the challenge from the subscription's own secret, as for a lapsed subscription re-created", async () => {
+    setSubscriptionLookupForTesting(lookupReturningSecret(SECRET));
+    const pending = vi.fn(async (_customerId: string) => []);
+    setPendingSecretsLookupForTesting(pending);
+
+    const res = await handler(
+      makeEvent({ headers: signedHeaders(SECRET, undefined, body), body }),
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ challenge: CHALLENGE });
+    expect(pending).not.toHaveBeenCalled();
+  });
+
+  it("refuses a challenge no registered secret verifies", async () => {
+    setSubscriptionLookupForTesting(notFound);
+    setPendingSecretsLookupForTesting(async () => [SECRET]);
+
+    const res = await handler(
+      makeEvent({
+        headers: signedHeaders(WRONG_SECRET, undefined, body),
+        body,
+        path: `/webhook/${CUSTOMER_ID}`,
+      }),
+    );
+
+    expect(res.statusCode).toBe(401);
+    expect(res.body).not.toContain(CHALLENGE);
+  });
+
+  it("refuses a stale verification even with a matching secret", async () => {
+    setSubscriptionLookupForTesting(notFound);
+    setPendingSecretsLookupForTesting(async () => [SECRET]);
+
+    const res = await handler(
+      makeEvent({
+        headers: signedHeaders(SECRET, { timestamp: new Date(Date.now() - 10 * 60 * 1000) }, body),
+        body,
+        path: `/webhook/${CUSTOMER_ID}`,
+      }),
+    );
+
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe("callbackCustomerId", () => {
+  it("parses the per-customer callback path", () => {
+    expect(callbackCustomerId("/webhook")).toBeUndefined();
+    expect(callbackCustomerId(`/webhook/${CUSTOMER_ID}`)).toBe(CUSTOMER_ID);
+    expect(callbackCustomerId("/webhook/nope")).toBeNull();
+    expect(callbackCustomerId("/other")).toBeNull();
   });
 });

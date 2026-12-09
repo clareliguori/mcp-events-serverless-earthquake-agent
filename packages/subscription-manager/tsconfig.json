@@ -5,5 +5,11 @@
     "outDir": "./dist"
   },
   "include": ["src/**/*"],
-  "references": [{ "path": "../shared" }]
+  "references": [
+    { "path": "../shared" },
+    { "path": "../mcp-server-core" },
+    { "path": "../usgs-server" },
+    { "path": "../scheduler-server" },
+    { "path": "../webhook-receiver" }
+  ]
 }

@@ -163,7 +163,9 @@ export const earthquakeDetectedEventSchema = z.object({
   name: z.literal(EVENT_NAME_EARTHQUAKE_DETECTED),
   timestamp: isoDateTimeSchema,
   data: earthquakeDetectedDataSchema,
-  cursor: z.string(),
+  // Absent means null (SEP-3415 Cursor Lifecycle).
+  cursor: z.string().nullable().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const briefingTriggerEventSchema = z.object({
@@ -171,13 +173,45 @@ export const briefingTriggerEventSchema = z.object({
   name: z.literal(EVENT_NAME_BRIEFING_TRIGGER),
   timestamp: isoDateTimeSchema,
   data: briefingTriggerDataSchema,
-  cursor: z.string(),
+  cursor: z.string().nullable().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
 /** Discriminated union of MCP event payloads. */
 export const mcpEventPayloadSchema = z.discriminatedUnion("name", [
   earthquakeDetectedEventSchema,
   briefingTriggerEventSchema,
+]);
+
+/**
+ * SEP-3415 webhook control envelopes: a webhook body with a top-level `type`
+ * is one of these, and a body without one is an event occurrence. `gap` and
+ * `terminated` are forwarded to the consumer; `verification` is answered by the
+ * endpoint itself, by echoing `challenge` in a 2xx body.
+ */
+export const webhookGapBodySchema = z.object({
+  type: z.literal("gap"),
+  cursor: z.string().nullable().optional(),
+});
+
+export const webhookTerminatedBodySchema = z.object({
+  type: z.literal("terminated"),
+  error: z.object({
+    code: z.number().int(),
+    message: z.string(),
+    data: z.unknown().optional(),
+  }),
+});
+
+export const webhookVerificationBodySchema = z.object({
+  type: z.literal("verification"),
+  challenge: z.string().min(1),
+});
+
+export const webhookControlBodySchema = z.discriminatedUnion("type", [
+  webhookGapBodySchema,
+  webhookTerminatedBodySchema,
+  webhookVerificationBodySchema,
 ]);
 
 // ---------------------------------------------------------------------------
@@ -302,6 +336,7 @@ export const reportSummarySchema = z.object({
 // ---------------------------------------------------------------------------
 
 export type CustomerConfigInput = z.infer<typeof customerConfigInputSchema>;
+export type WebhookControlBody = z.infer<typeof webhookControlBodySchema>;
 export type SubscribeParamsInput = z.infer<typeof subscribeParamsSchema>;
 export type SubscribeResult = z.output<typeof subscribeResultSchema>;
 export type McpEventPayloadInput = z.infer<typeof mcpEventPayloadSchema>;

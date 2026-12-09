@@ -160,6 +160,21 @@ export class DataApiStack extends cdk.Stack {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
+    // --- DynamoDB: Pending webhook secrets (TTL) -------------------------------
+    // Secrets the Subscription Manager is about to send on events/subscribe,
+    // registered before the call so the Webhook Receiver can answer the MCP
+    // server's SEP-3415 endpoint verification handshake, which arrives before
+    // the subscription record exists. Keyed by customer (the callback URL
+    // carries the customerId, which is how the receiver finds them). Withdrawn
+    // after the subscribe, and expired by TTL regardless.
+    const pendingSecretsTable = new dynamodb.Table(this, "PendingSecretsTable", {
+      partitionKey: { name: "customerId", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "pendingId", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: "ttl",
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
     // --- KMS: per-table key for client-side secret encryption ----------------
     // The per-subscription Standard Webhooks secret is client-side field-
     // encrypted with this customer-managed key by the Data API Lambda BEFORE
@@ -249,6 +264,7 @@ export class DataApiStack extends cdk.Stack {
         CUSTOMER_CONFIG_TABLE_NAME: customerConfigTable.tableName,
         SUBSCRIPTIONS_TABLE_NAME: subscriptionsTable.tableName,
         SUBSCRIPTIONS_BY_CUSTOMER_INDEX: subscriptionsByCustomerIndex,
+        PENDING_SECRETS_TABLE_NAME: pendingSecretsTable.tableName,
         REPORTS_BUCKET_NAME: reportsBucket.bucketName,
         SESSIONS_BUCKET_NAME: sessionsBucketName,
         COGNITO_USER_POOL_ID: userPool.userPoolId,
@@ -261,6 +277,7 @@ export class DataApiStack extends cdk.Stack {
     // --- IAM grants (least privilege) ----------------------------------------
     customerConfigTable.grantReadWriteData(handlerFn);
     subscriptionsTable.grantReadWriteData(handlerFn);
+    pendingSecretsTable.grantReadWriteData(handlerFn);
     reportsBucket.grantReadWrite(handlerFn);
     // kms:Encrypt/Decrypt on the Subscriptions table key so the Data API Lambda
     // can client-side field-encrypt the secret attribute on write and decrypt
@@ -421,6 +438,10 @@ export class DataApiStack extends cdk.Stack {
     const backendCustomer = backendCustomers.addResource("{customerId}");
     const backendConfig = backendCustomer.addResource("config");
     backendConfig.addMethod("GET", integration, iamAuth);
+    const pendingSecrets = backendCustomer.addResource("pending-secrets");
+    pendingSecrets.addMethod("GET", integration, iamAuth);
+    pendingSecrets.addMethod("POST", integration, iamAuth);
+    pendingSecrets.addResource("{pendingId}").addMethod("DELETE", integration, iamAuth);
 
     // IAM-authorized greedy fallback so backend SigV4 callers have an
     // IAM-protected path across the rest of the API surface (see the
