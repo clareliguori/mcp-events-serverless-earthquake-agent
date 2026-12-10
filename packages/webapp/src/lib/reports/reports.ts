@@ -75,6 +75,8 @@ export interface ReportSummary {
 /** Response envelope for the report list endpoint. */
 export interface ReportListResponse {
   reports: ReportSummary[];
+  /** Present when more reports are waiting; pass it back as `cursor`. */
+  nextCursor?: string;
 }
 
 // ---------------------------------------------------------------------------

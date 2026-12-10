@@ -15,18 +15,24 @@ import type {
 } from "./reports.js";
 
 /**
- * GET the list of briefing report summaries for a customer
- * (`GET /customers/:customerId/reports`), newest-first. Returns an empty array
- * when the customer has no reports yet.
+ * GET one page of a customer's briefing report summaries
+ * (`GET /customers/:customerId/reports`), newest-first. Pass the previous
+ * page's `nextCursor` as `cursor` for the next page; `nextCursor` is absent on
+ * the last page.
  */
 export async function fetchReports(
   customerId: string,
-): Promise<ReportSummary[]> {
+  cursor?: string,
+): Promise<{ reports: ReportSummary[]; nextCursor?: string }> {
+  const query = cursor === undefined ? "" : `?cursor=${encodeURIComponent(cursor)}`;
   const response = await apiRequest<ReportListResponse>(
     "GET",
-    `/customers/${customerId}/reports`,
+    `/customers/${customerId}/reports${query}`,
   );
-  return response?.reports ?? [];
+  return {
+    reports: response?.reports ?? [],
+    ...(response?.nextCursor ? { nextCursor: response.nextCursor } : {}),
+  };
 }
 
 /**

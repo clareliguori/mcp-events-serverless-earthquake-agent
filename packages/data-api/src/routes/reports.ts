@@ -7,19 +7,27 @@
  * - POST /customers/:customerId/reports
  *
  * Reports are stored as JSON in S3 at `reports/{customerId}/{reportId}.json`
- * (Requirement 9.6). The bucket name is supplied by the CDK stack via the
- * `REPORTS_BUCKET_NAME` environment variable.
+ * (Requirement 9.6), with a {@link ReportSummary} for each in the DynamoDB
+ * reports index (partition `customerId`, sort `sortKey` =
+ * `{generatedAt}#{reportId}`), which is what the list route reads. S3 keys are
+ * random report ids, so listing S3 cannot return the newest reports without
+ * reading every report; the index can. The bucket and table names come from
+ * the `REPORTS_BUCKET_NAME` and `REPORTS_TABLE_NAME` environment variables.
+ *
+ * Reports are kept for {@link REPORT_RETENTION_DAYS} days: an S3 lifecycle
+ * rule expires the objects, and the index row carries a matching DynamoDB TTL.
  *
  * Behavior (Requirements 9.6, 9.7):
- * - GET list   — read every report under the customer's prefix, project each to
- *                a lightweight {@link ReportSummary}, and return them sorted
- *                newest-first by `generatedAt`. `?latest=true` returns only the
- *                most recent report (a single-element list).
+ * - GET list   — one page of summaries from the index, newest first:
+ *                `?limit=` (default {@link DEFAULT_PAGE_SIZE}, at most
+ *                {@link MAX_PAGE_SIZE}) and `?cursor=` (the previous page's
+ *                `nextCursor`). `?latest=true` returns only the most recent
+ *                report.
  * - GET by id  — read and return the full {@link BriefingReport}; 404 when the
  *                object is absent.
  * - POST       — validate the body (400 on failure), generating a `reportId`
- *                when the caller does not supply one, write the report JSON, and
- *                return `{ reportId }`.
+ *                when the caller does not supply one, write the report JSON and
+ *                its index row, and return `{ reportId }`.
  *
  * Authorization (Cognito `sub` == `customerId`, or an IAM backend caller) is
  * enforced by the handler before dispatch, so these handlers focus on
@@ -31,7 +39,6 @@ import { randomUUID } from "node:crypto";
 
 import {
   GetObjectCommand,
-  ListObjectsV2Command,
   NoSuchKey,
   PutObjectCommand,
   S3Client,
@@ -42,10 +49,24 @@ import {
   customerIdSchema,
   uuidV4Schema,
 } from "@mcp-events/shared";
+import { PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 
 import { badRequest, notFound } from "../http.js";
 import type { ApiResult, RouteContext } from "../types.js";
+import { getDocumentClient } from "./subscriptions.js";
+
+/**
+ * How long reports are kept. The reports bucket's lifecycle rule in
+ * `DataApiStack` uses the same number; change both together.
+ */
+export const REPORT_RETENTION_DAYS = 90;
+
+/** Summaries per page when the caller gives no `limit`. */
+export const DEFAULT_PAGE_SIZE = 20;
+
+/** The largest `limit` accepted. */
+export const MAX_PAGE_SIZE = 100;
 
 /** First N characters of a report summary kept in a {@link ReportSummary}. */
 const SUMMARY_PREVIEW_LENGTH = 200;
@@ -81,14 +102,75 @@ function bucketName(): string {
   return name;
 }
 
+/** Resolve the reports index table name from the environment. */
+function tableName(): string {
+  const name = process.env.REPORTS_TABLE_NAME;
+  if (!name) {
+    throw new Error("REPORTS_TABLE_NAME is not set");
+  }
+  return name;
+}
+
+/** One row of the reports index: a summary, keyed for newest-first queries. */
+export interface ReportIndexItem extends ReportSummary {
+  customerId: string;
+  /** `{generatedAt as ISO 8601 UTC}#{reportId}`: sorts by time, unique per report. */
+  sortKey: string;
+  /** Epoch seconds when the row expires (DynamoDB TTL). */
+  ttl: number;
+}
+
+/** Build the index row for a report written at `writtenAt`. */
+export function toIndexItem(report: BriefingReport, writtenAt: Date): ReportIndexItem {
+  const generatedAt = new Date(report.generatedAt).toISOString();
+  return {
+    customerId: report.customerId,
+    sortKey: `${generatedAt}#${report.reportId}`,
+    ...toSummary(report),
+    ttl: Math.floor(writtenAt.getTime() / 1000) + REPORT_RETENTION_DAYS * 24 * 60 * 60,
+  };
+}
+
+/** Encode a DynamoDB `LastEvaluatedKey` as an opaque page cursor. */
+function encodeCursor(key: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(key)).toString("base64url");
+}
+
+/**
+ * Decode a page cursor, which must be one this route issued for the same
+ * customer; anything else is a 400.
+ */
+function decodeCursor(cursor: string, customerId: string): Record<string, string> {
+  try {
+    const key = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as unknown;
+    if (
+      typeof key === "object" &&
+      key !== null &&
+      (key as { customerId?: unknown }).customerId === customerId &&
+      typeof (key as { sortKey?: unknown }).sortKey === "string" &&
+      Object.keys(key).length === 2
+    ) {
+      return key as Record<string, string>;
+    }
+  } catch {
+    // Fall through to the 400.
+  }
+  throw badRequest("cursor is not valid");
+}
+
+/** Parse `?limit=`, defaulting to {@link DEFAULT_PAGE_SIZE}. */
+function pageSize(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_PAGE_SIZE;
+  const limit = Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
+    throw badRequest(`limit must be an integer from 1 to ${MAX_PAGE_SIZE}`);
+  }
+  return limit;
+}
+
 /** S3 key for a customer's report. */
 function reportKey(customerId: string, reportId: string): string {
   return `reports/${customerId}/${reportId}.json`;
-}
-
-/** S3 key prefix for all of a customer's reports. */
-function reportPrefix(customerId: string): string {
-  return `reports/${customerId}/`;
 }
 
 /** Flatten a {@link z.ZodError} into a single human-readable message. */
@@ -128,7 +210,7 @@ function requireReportId(ctx: RouteContext): string {
 }
 
 /** Project a full report to its lightweight list representation. */
-function toSummary(report: BriefingReport): ReportSummary {
+export function toSummary(report: BriefingReport): ReportSummary {
   return {
     reportId: report.reportId,
     generatedAt: report.generatedAt,
@@ -174,62 +256,55 @@ function isNotFound(error: unknown): boolean {
   return status === 404;
 }
 
-/** Extract the `reportId` from an S3 key (`reports/{customerId}/{reportId}.json`). */
-function reportIdFromKey(key: string): string | undefined {
-  const match = /\/([^/]+)\.json$/.exec(key);
-  return match?.[1];
-}
-
 /**
- * GET /customers/:customerId/reports — list a customer's report summaries.
- *
- * Reports are returned newest-first by `generatedAt`. `?latest=true` returns
- * only the most recent report as a single-element list.
+ * GET /customers/:customerId/reports — one page of a customer's report
+ * summaries, newest first, from the reports index. Responds
+ * `{ reports, nextCursor? }`; `nextCursor` is present when more reports are
+ * waiting. `?latest=true` returns only the most recent report.
  */
 export async function listReports(ctx: RouteContext): Promise<ApiResult> {
   const customerId = requireCustomerId(ctx);
   const latestOnly = ctx.query.latest === "true";
+  const limit = latestOnly ? 1 : pageSize(ctx.query.limit);
+  const cursor = ctx.query.cursor;
 
-  // Page through the customer's report objects.
-  const keys: string[] = [];
-  let continuationToken: string | undefined;
-  do {
-    const listing = await getS3Client().send(
-      new ListObjectsV2Command({
-        Bucket: bucketName(),
-        Prefix: reportPrefix(customerId),
-        ContinuationToken: continuationToken,
-      }),
-    );
-    for (const obj of listing.Contents ?? []) {
-      if (obj.Key?.endsWith(".json")) {
-        keys.push(obj.Key);
-      }
-    }
-    continuationToken = listing.IsTruncated
-      ? listing.NextContinuationToken
-      : undefined;
-  } while (continuationToken);
-
-  // Read each report body and project to a summary.
-  const reports = await Promise.all(
-    keys.map(async (key) => {
-      const reportId = reportIdFromKey(key);
-      if (!reportId) {
-        return undefined;
-      }
-      const report = await readReport(customerId, reportId);
-      return report ? toSummary(report) : undefined;
+  const result = await getDocumentClient().send(
+    new QueryCommand({
+      TableName: tableName(),
+      KeyConditionExpression: "customerId = :customerId",
+      // TTL deletes lazily, so rows past their expiry can still be returned.
+      FilterExpression: "#ttl > :now",
+      ExpressionAttributeNames: { "#ttl": "ttl" },
+      ExpressionAttributeValues: {
+        ":customerId": customerId,
+        ":now": Math.floor(Date.now() / 1000),
+      },
+      ScanIndexForward: false,
+      Limit: limit,
+      ...(cursor && !latestOnly
+        ? { ExclusiveStartKey: decodeCursor(cursor, customerId) }
+        : {}),
     }),
   );
 
-  const summaries = reports
-    .filter((r): r is ReportSummary => r !== undefined)
-    .sort((a, b) => Date.parse(b.generatedAt) - Date.parse(a.generatedAt));
+  const reports: ReportSummary[] = ((result.Items ?? []) as ReportIndexItem[]).map(
+    ({ reportId, generatedAt, periodStart, periodEnd, totalEarthquakes, summary }) => ({
+      reportId,
+      generatedAt,
+      periodStart,
+      periodEnd,
+      totalEarthquakes,
+      summary,
+    }),
+  );
+  const nextCursor =
+    !latestOnly && result.LastEvaluatedKey !== undefined
+      ? encodeCursor(result.LastEvaluatedKey)
+      : undefined;
 
   return {
     statusCode: 200,
-    body: { reports: latestOnly ? summaries.slice(0, 1) : summaries },
+    body: nextCursor === undefined ? { reports } : { reports, nextCursor },
   };
 }
 
@@ -290,6 +365,10 @@ export async function createReport(ctx: RouteContext): Promise<ApiResult> {
       Body: JSON.stringify(report),
       ContentType: "application/json",
     }),
+  );
+  // Written after the object, so a listed report can always be opened.
+  await getDocumentClient().send(
+    new PutCommand({ TableName: tableName(), Item: toIndexItem(report, new Date()) }),
   );
 
   return { statusCode: 201, body: { reportId: report.reportId } };

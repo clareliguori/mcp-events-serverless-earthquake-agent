@@ -15,28 +15,40 @@
 import {
   GetObjectCommand,
   type GetObjectCommandOutput,
-  ListObjectsV2Command,
   NoSuchKey,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  PutCommand,
+  QueryCommand,
+} from "@aws-sdk/lib-dynamodb";
 import type { BriefingReport } from "@mcp-events/shared";
 import { mockClient } from "aws-sdk-client-mock";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_PAGE_SIZE,
+  REPORT_RETENTION_DAYS,
   createReport,
   getReport,
   listReports,
   setS3ClientForTesting,
+  toIndexItem,
 } from "./reports.js";
+import { setDocumentClientForTesting } from "./subscriptions.js";
 import type { AuthContext, RouteContext } from "../types.js";
 
 const BUCKET = "test-reports-bucket";
 const CUSTOMER_ID = "11111111-1111-4111-8111-111111111111";
 const REPORT_ID = "22222222-2222-4222-8222-222222222222";
 
+const TABLE = "test-reports-index";
+
 const s3Mock = mockClient(S3Client);
+const ddbMock = mockClient(DynamoDBDocumentClient);
 
 /** A full BriefingReport for the test customer. */
 function makeReport(overrides: Partial<BriefingReport> = {}): BriefingReport {
@@ -106,17 +118,23 @@ function makeContext(opts: {
 
 beforeEach(() => {
   s3Mock.reset();
+  ddbMock.reset();
   setS3ClientForTesting(new S3Client({}));
+  setDocumentClientForTesting(DynamoDBDocumentClient.from(new DynamoDBClient({})));
   process.env.REPORTS_BUCKET_NAME = BUCKET;
+  process.env.REPORTS_TABLE_NAME = TABLE;
 });
 
 afterEach(() => {
   setS3ClientForTesting(undefined);
+  setDocumentClientForTesting(undefined);
   delete process.env.REPORTS_BUCKET_NAME;
+  delete process.env.REPORTS_TABLE_NAME;
 });
 
 afterAll(() => {
   s3Mock.restore();
+  ddbMock.restore();
 });
 
 describe("getReport", () => {
@@ -158,67 +176,72 @@ describe("getReport", () => {
 });
 
 describe("listReports", () => {
-  const olderId = "33333333-3333-4333-8333-333333333333";
-  const newerId = "44444444-4444-4444-8444-444444444444";
+  const newer = toIndexItem(
+    makeReport({ reportId: "44444444-4444-4444-8444-444444444444", generatedAt: "2024-03-01T08:00:00.000Z" }),
+    new Date(),
+  );
+  const older = toIndexItem(
+    makeReport({ reportId: "33333333-3333-4333-8333-333333333333", generatedAt: "2024-01-01T08:00:00.000Z" }),
+    new Date(),
+  );
 
-  function seedTwoReports(): void {
-    const older = makeReport({
-      reportId: olderId,
-      generatedAt: "2024-01-01T08:00:00.000Z",
-    });
-    const newer = makeReport({
-      reportId: newerId,
-      generatedAt: "2024-03-01T08:00:00.000Z",
-    });
-    s3Mock.on(ListObjectsV2Command).resolves({
-      Contents: [{ Key: key(olderId) }, { Key: key(newerId) }],
-      IsTruncated: false,
-    });
-    s3Mock
-      .on(GetObjectCommand, { Bucket: BUCKET, Key: key(olderId) })
-      .resolves({ Body: streamBody(JSON.stringify(older)) });
-    s3Mock
-      .on(GetObjectCommand, { Bucket: BUCKET, Key: key(newerId) })
-      .resolves({ Body: streamBody(JSON.stringify(newer)) });
-  }
-
-  it("returns report summaries sorted newest-first", async () => {
-    seedTwoReports();
+  it("returns one page of summaries newest-first from the index, without reading S3", async () => {
+    ddbMock.on(QueryCommand).resolves({ Items: [newer, older] });
 
     const res = await listReports(makeContext({ method: "GET" }));
 
-    expect(res.statusCode).toBe(200);
-    const body = res.body as { reports: { reportId: string }[] };
-    expect(body.reports.map((r) => r.reportId)).toEqual([newerId, olderId]);
-    // Summaries are lightweight: no full report fields like notableQuakes.
-    expect(body.reports[0]).not.toHaveProperty("notableQuakes");
-
-    const listCall = s3Mock.commandCalls(ListObjectsV2Command)[0];
-    expect(listCall.args[0].input).toMatchObject({
-      Bucket: BUCKET,
-      Prefix: `reports/${CUSTOMER_ID}/`,
+    expect(res).toEqual({
+      statusCode: 200,
+      body: {
+        reports: [newer, older].map(({ reportId, generatedAt, periodStart, periodEnd, totalEarthquakes, summary }) => ({
+          reportId, generatedAt, periodStart, periodEnd, totalEarthquakes, summary,
+        })),
+      },
     });
+    const input = ddbMock.commandCalls(QueryCommand)[0].args[0].input;
+    expect(input).toMatchObject({ TableName: TABLE, ScanIndexForward: false, Limit: DEFAULT_PAGE_SIZE });
+    expect(input.ExpressionAttributeValues?.[":customerId"]).toBe(CUSTOMER_ID);
+    expect(s3Mock.calls()).toHaveLength(0);
+  });
+
+  it("returns a cursor when more reports are waiting, and resumes from it", async () => {
+    const last = { customerId: CUSTOMER_ID, sortKey: older.sortKey };
+    ddbMock.on(QueryCommand).resolvesOnce({ Items: [newer], LastEvaluatedKey: last }).resolvesOnce({ Items: [older] });
+
+    const first = await listReports(makeContext({ method: "GET", query: { limit: "1" } }));
+    const { nextCursor } = first.body as { nextCursor: string };
+    expect(typeof nextCursor).toBe("string");
+
+    const second = await listReports(makeContext({ method: "GET", query: { limit: "1", cursor: nextCursor } }));
+    expect(second.body).not.toHaveProperty("nextCursor");
+    const calls = ddbMock.commandCalls(QueryCommand).map((c) => c.args[0].input);
+    expect(calls[0].Limit).toBe(1);
+    expect(calls[1].ExclusiveStartKey).toEqual(last);
+  });
+
+  it("rejects a cursor issued for another customer, a garbled cursor, and a bad limit", async () => {
+    const foreign = Buffer.from(
+      JSON.stringify({ customerId: "55555555-5555-4555-8555-555555555555", sortKey: "x" }),
+    ).toString("base64url");
+    for (const query of [{ cursor: foreign }, { cursor: "not-a-cursor" }, { limit: "0" }, { limit: "101" }]) {
+      await expect(listReports(makeContext({ method: "GET", query }))).rejects.toMatchObject({ statusCode: 400 });
+    }
+    expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(0);
   });
 
   it("returns only the most recent report when ?latest=true", async () => {
-    seedTwoReports();
+    ddbMock.on(QueryCommand).resolves({ Items: [newer], LastEvaluatedKey: { customerId: CUSTOMER_ID, sortKey: newer.sortKey } });
 
-    const res = await listReports(
-      makeContext({ method: "GET", query: { latest: "true" } }),
-    );
+    const res = await listReports(makeContext({ method: "GET", query: { latest: "true" } }));
 
-    const body = res.body as { reports: { reportId: string }[] };
-    expect(body.reports).toHaveLength(1);
-    expect(body.reports[0].reportId).toBe(newerId);
+    expect((res.body as { reports: unknown[] }).reports).toHaveLength(1);
+    expect(res.body).not.toHaveProperty("nextCursor");
+    expect(ddbMock.commandCalls(QueryCommand)[0].args[0].input.Limit).toBe(1);
   });
 
   it("returns an empty list when the customer has no reports", async () => {
-    s3Mock
-      .on(ListObjectsV2Command)
-      .resolves({ Contents: [], IsTruncated: false });
-
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
     const res = await listReports(makeContext({ method: "GET" }));
-
     expect(res.body).toEqual({ reports: [] });
   });
 
@@ -232,6 +255,7 @@ describe("listReports", () => {
 describe("createReport", () => {
   it("writes the report JSON to the per-customer key and returns reportId", async () => {
     s3Mock.on(PutObjectCommand).resolves({});
+    ddbMock.on(PutCommand).resolves({});
 
     const res = await createReport(
       makeContext({ method: "POST", body: makeReport() }),
@@ -248,10 +272,23 @@ describe("createReport", () => {
     const stored = JSON.parse(input.Body as string) as BriefingReport;
     expect(stored.reportId).toBe(REPORT_ID);
     expect(stored.customerId).toBe(CUSTOMER_ID);
+
+    // ...and its index row, keyed for newest-first listing, expiring with the report.
+    const item = ddbMock.commandCalls(PutCommand)[0].args[0].input.Item!;
+    expect(item).toMatchObject({
+      customerId: CUSTOMER_ID,
+      sortKey: `2024-02-01T08:00:00.000Z#${REPORT_ID}`,
+      reportId: REPORT_ID,
+      totalEarthquakes: 3,
+    });
+    expect(item).not.toHaveProperty("notableQuakes");
+    const expectedTtl = Math.floor(Date.now() / 1000) + REPORT_RETENTION_DAYS * 86400;
+    expect(Math.abs((item.ttl as number) - expectedTtl)).toBeLessThan(5);
   });
 
   it("generates a reportId when the body omits one", async () => {
     s3Mock.on(PutObjectCommand).resolves({});
+    ddbMock.on(PutCommand).resolves({});
     const { reportId: _omit, ...withoutId } = makeReport();
 
     const res = await createReport(

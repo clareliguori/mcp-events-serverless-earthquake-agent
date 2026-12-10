@@ -17,12 +17,8 @@
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DecryptCommand, KMSClient } from "@aws-sdk/client-kms";
-import {
-  GetObjectCommand,
-  ListObjectsV2Command,
-  S3Client,
-} from "@aws-sdk/client-s3";
-import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DynamoDBDocumentClient, GetCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import type { APIGatewayProxyEvent } from "aws-lambda";
 import { mockClient } from "aws-sdk-client-mock";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -60,6 +56,7 @@ afterEach(() => {
   setSubscriptionsKmsClientForTesting(undefined);
   delete process.env.SESSIONS_BUCKET_NAME;
   delete process.env.REPORTS_BUCKET_NAME;
+  delete process.env.REPORTS_TABLE_NAME;
   delete process.env.SUBSCRIPTIONS_TABLE_NAME;
   delete process.env.SUBSCRIPTION_SECRET_KEY_ID;
   delete process.env.CUSTOMER_CONFIG_TABLE_NAME;
@@ -147,12 +144,12 @@ describe("Data API handler — routing", () => {
 describe("Data API handler — Cognito authorization", () => {
   it("allows a Cognito caller to reach their own customer resource", async () => {
     // The reports list route is implemented (task 4.4): a matched + authorized
-    // request reaches the handler, which lists the (mocked, empty) S3 prefix.
-    process.env.REPORTS_BUCKET_NAME = "test-reports-bucket";
-    setReportsS3ClientForTesting(new S3Client({}));
-    s3Mock
-      .on(ListObjectsV2Command)
-      .resolves({ Contents: [], IsTruncated: false });
+    // request reaches the handler, which queries the (mocked, empty) reports index.
+    process.env.REPORTS_TABLE_NAME = "test-reports-index";
+    setSubscriptionsDocumentClientForTesting(
+      DynamoDBDocumentClient.from(new DynamoDBClient({})),
+    );
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
 
     const res = await handler(
       makeEvent({
@@ -192,11 +189,11 @@ describe("Data API handler — IAM authorization", () => {
   it("allows an IAM caller to access any customer", async () => {
     // The reports list route is implemented (task 4.4); an IAM caller may reach
     // any customer's resources.
-    process.env.REPORTS_BUCKET_NAME = "test-reports-bucket";
-    setReportsS3ClientForTesting(new S3Client({}));
-    s3Mock
-      .on(ListObjectsV2Command)
-      .resolves({ Contents: [], IsTruncated: false });
+    process.env.REPORTS_TABLE_NAME = "test-reports-index";
+    setSubscriptionsDocumentClientForTesting(
+      DynamoDBDocumentClient.from(new DynamoDBClient({})),
+    );
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
 
     const res = await handler(
       makeEvent({

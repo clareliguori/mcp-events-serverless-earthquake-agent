@@ -435,6 +435,19 @@ it runs as part of `npm test`.
      message, stable across retries), not `eventId` (shared by every
      subscription the event matches).
 
+- **Report lists come from a DynamoDB index, and reports expire after 90
+  days.** `createReport` writes the report JSON to S3 and a summary row to the
+  reports index table (`customerId` + `sortKey` = `{generatedAt}#{reportId}`),
+  and `GET /customers/{id}/reports` is one newest-first Query page (`limit`,
+  default 20, max 100; opaque `cursor` = the previous `nextCursor`). Never list
+  reports from S3: the keys are random report ids, so finding the newest means
+  reading every object (it had grown to 550 GETs per page load). Retention is
+  `REPORT_RETENTION_DAYS` in `data-api/src/routes/reports.ts` and in
+  `data-api-stack.ts` (the bucket lifecycle rule); change both together. The
+  index row's TTL is the write time plus the same window, so a report and its
+  row expire together. Anything that writes reports outside `createReport`
+  must also write the index row.
+
 - **Webhook secret handling** (Requirement 17.9): the **Data API** Lambda is the
   only client-side encryptor/decryptor of its Subscriptions table secret — it
   returns/accepts the plaintext `whsec_` over IAM-authed HTTPS. The

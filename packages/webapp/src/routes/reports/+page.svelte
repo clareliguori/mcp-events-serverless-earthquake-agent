@@ -22,6 +22,9 @@
   type TriggerState = "idle" | "triggering" | "triggered" | "error";
 
   let reports = $state<ReportSummary[]>([]);
+  let nextCursor = $state<string | undefined>(undefined);
+  let loadingMore = $state(false);
+  let loadMoreError = $state<string | null>(null);
   let loadState = $state<LoadState>("loading");
   let loadError = $state<string | null>(null);
   let triggerState = $state<TriggerState>("idle");
@@ -36,11 +39,32 @@
     loadState = "loading";
     loadError = null;
     try {
-      reports = await fetchReports(customerId);
+      const page = await fetchReports(customerId);
+      reports = page.reports;
+      nextCursor = page.nextCursor;
       loadState = "ready";
     } catch (err) {
       loadError = err instanceof Error ? err.message : String(err);
       loadState = "error";
+    }
+  }
+
+  // Append the next page of older reports.
+  async function loadMore(): Promise<void> {
+    const customerId = auth.customerId;
+    if (!customerId || nextCursor === undefined) {
+      return;
+    }
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const page = await fetchReports(customerId, nextCursor);
+      reports = [...reports, ...page.reports];
+      nextCursor = page.nextCursor;
+    } catch (err) {
+      loadMoreError = err instanceof Error ? err.message : String(err);
+    } finally {
+      loadingMore = false;
     }
   }
 
@@ -202,6 +226,21 @@
           </li>
         {/each}
       </ul>
+      {#if nextCursor !== undefined}
+        <div class="flex flex-col items-center gap-2">
+          <Button variant="outline" onclick={() => void loadMore()} disabled={loadingMore}>
+            {#if loadingMore}
+              <LoaderCircleIcon class="animate-spin" />
+              Loading…
+            {:else}
+              Load older reports
+            {/if}
+          </Button>
+          {#if loadMoreError}
+            <p class="text-destructive text-sm">Couldn't load more reports: {loadMoreError}</p>
+          {/if}
+        </div>
+      {/if}
     {/if}
   {/if}
 </main>

@@ -12,8 +12,12 @@ import * as route53 from "aws-cdk-lib/aws-route53";
 import * as route53targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
+
 import { addApiGatewayAlarms, addLambdaAlarms, addLogErrorAlarm } from "./alarms.js";
 import { resolveDomainName, type SharedProps } from "./shared-props.js";
+
+/** Days a briefing report is kept; matches REPORT_RETENTION_DAYS in data-api routes/reports.ts. */
+const REPORT_RETENTION_DAYS = 90;
 
 export type DataApiStackProps = cdk.StackProps & SharedProps;
 
@@ -197,14 +201,34 @@ export class DataApiStack extends cdk.Stack {
     // --- S3: Briefing reports bucket -----------------------------------------
     // Reports are stored at reports/{customerId}/{reportId}.json (Requirement
     // 9.6). The bucket is private; the Data API Lambda is the only reader and
-    // writer.
+    // writer. Reports expire after REPORT_RETENTION_DAYS (data-api
+    // routes/reports.ts), the same window as the index rows' TTL below.
     const reportsBucket = new s3.Bucket(this, "ReportsBucket", {
+      lifecycleRules: [
+        {
+          id: "ExpireReports",
+          prefix: "reports/",
+          expiration: cdk.Duration.days(REPORT_RETENTION_DAYS),
+        },
+      ],
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
       // Demo sample: remove the bucket and its contents with the stack.
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
+    });
+
+    // --- DynamoDB: Reports index (TTL) ----------------------------------------
+    // One summary row per report, sorted by generatedAt within a customer, so
+    // the list route reads one page with a single Query instead of fetching
+    // every report from S3. Rows expire with their report.
+    const reportsIndexTable = new dynamodb.Table(this, "ReportsIndexTable", {
+      partitionKey: { name: "customerId", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sortKey", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: "ttl",
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
     // --- Cross-stack imports --------------------------------------------------
@@ -266,6 +290,7 @@ export class DataApiStack extends cdk.Stack {
         SUBSCRIPTIONS_BY_CUSTOMER_INDEX: subscriptionsByCustomerIndex,
         PENDING_SECRETS_TABLE_NAME: pendingSecretsTable.tableName,
         REPORTS_BUCKET_NAME: reportsBucket.bucketName,
+        REPORTS_TABLE_NAME: reportsIndexTable.tableName,
         SESSIONS_BUCKET_NAME: sessionsBucketName,
         COGNITO_USER_POOL_ID: userPool.userPoolId,
         ALLOWED_ORIGIN: allowedOriginEnv,
@@ -279,6 +304,7 @@ export class DataApiStack extends cdk.Stack {
     subscriptionsTable.grantReadWriteData(handlerFn);
     pendingSecretsTable.grantReadWriteData(handlerFn);
     reportsBucket.grantReadWrite(handlerFn);
+    reportsIndexTable.grantReadWriteData(handlerFn);
     // kms:Encrypt/Decrypt on the Subscriptions table key so the Data API Lambda
     // can client-side field-encrypt the secret attribute on write and decrypt
     // it on read (Requirement 17.5). This key is used only by this Lambda.
@@ -506,6 +532,11 @@ export class DataApiStack extends cdk.Stack {
       value: subscriptionsTable.tableArn,
       description: "ARN of the Subscriptions DynamoDB table",
       exportName: "EarthquakeAgent-SubscriptionsTableArn",
+    });
+
+    new cdk.CfnOutput(this, "ReportsIndexTableName", {
+      value: reportsIndexTable.tableName,
+      description: "Reports index table (summaries for the paginated list route)",
     });
 
     new cdk.CfnOutput(this, "SubscriptionsTableName", {
