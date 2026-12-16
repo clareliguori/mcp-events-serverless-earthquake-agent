@@ -149,22 +149,14 @@ export async function settleDeliveries(
   events: Pick<EventsExtension, "settled">,
   deadlineMs: number = SETTLE_DEADLINE_MS,
 ): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), deadlineMs);
-  });
   try {
-    const settled = await Promise.race([
-      events.settled().then(() => true as const),
-      deadline,
-    ]);
-    if (!settled) {
-      console.error("Webhook deliveries did not settle before the deadline", {
-        deadlineMs,
-      });
-    }
-    return settled;
-  } finally {
-    clearTimeout(timer);
+    await events.settled({ signal: AbortSignal.timeout(deadlineMs) });
+    return true;
+  } catch (error) {
+    if ((error as { name?: string }).name !== "TimeoutError") throw error;
+    console.error("Webhook deliveries did not settle before the deadline", {
+      deadlineMs,
+    });
+    return false;
   }
 }

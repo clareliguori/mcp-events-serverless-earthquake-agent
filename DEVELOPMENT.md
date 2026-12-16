@@ -63,30 +63,24 @@ zod, etc.) are hoisted to the root `package.json`.
 
 The MCP SDK (`@modelcontextprotocol/server`, `@modelcontextprotocol/client` and
 `@modelcontextprotocol/core`) is installed from vendored tarballs in `vendor/`.
-They are built from the draft SEP-3415 Events support in
-[typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)
-(branch `feature/ext-events-sep-3415`) plus one commit (branch
-[`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
-on Clare's fork) that adds what a serverless host needs: `EventsExtension.settled()`, which resolves once every
-webhook delivery started so far has been acknowledged or abandoned, and the
-`webhookRetryDelaysMs` option for hosts whose invocations can't wait out the
-default schedule. (This app keeps the default schedule and a 10-minute Lambda
-timeout instead.) A
-root `overrides` entry makes the server and client tarballs use the vendored
-core. To regenerate the tarballs:
+They are built from [`abf757e`](https://github.com/modelcontextprotocol/typescript-sdk/commit/abf757e9914778291a167837c919cee97a7db75b) on the SDK's `main` branch, the merge of the
+SEP-3415 Events support in [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209), which has not been released yet. Once a
+release includes it, replace the `file:vendor/...` entries in the root
+`package.json` with that version and delete `vendor/`. Until then a root
+`overrides` entry makes the server and client tarballs use the vendored core.
+To regenerate the tarballs from a newer commit:
 
 ```bash
-cd ~/code/mcp/typescript-sdk            # the PR branch plus the serverless commit
-pnpm install
+git clone https://github.com/modelcontextprotocol/typescript-sdk.git /tmp/mcp-sdk
+cd /tmp/mcp-sdk && git checkout <commit>
+pnpm install --frozen-lockfile
 pnpm --filter @modelcontextprotocol/core --filter @modelcontextprotocol/core-internal \
   --filter @modelcontextprotocol/server --filter @modelcontextprotocol/client run build
 for p in core server client; do
   (cd packages/$p && pnpm pack --pack-destination /tmp/mcp-sdk-packs/)
 done
-for p in core server client; do
-  cp /tmp/mcp-sdk-packs/modelcontextprotocol-$p-*.tgz \
-    ~/code/mcp-events-serverless-earthquake-agent/vendor/modelcontextprotocol-$p-2.4.0-sep3415.tgz
-done
+# Name the tarballs <version>-<short commit>, update the three file: paths in the
+# root package.json to match, then:
 cd ~/code/mcp-events-serverless-earthquake-agent && npm install
 ```
 

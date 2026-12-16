@@ -102,6 +102,10 @@ export function createUsgsServer(
       // Poll would read a per-instance buffer and push needs a held-open stream;
       // neither works on Lambda behind API Gateway, so webhook is the only mode.
       delivery: { poll: false, push: false },
+      // Subscribers never resume from a cursor, and each Lambda instance has its
+      // own emit buffer, so there is nothing to replay. Without this, every cold
+      // instance follows its first delivery to an older subscription with a gap.
+      replay: false,
       match: (_ctx, event, args) =>
         matchesFilter(event.data, args as SubscriptionParams),
     },

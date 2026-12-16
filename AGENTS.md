@@ -310,12 +310,10 @@ it runs as part of `npm test`.
 - Do not edit generated artifacts: `**/dist`, `**/*.tsbuildinfo`,
   `packages/cdk/cdk.out`, `packages/webapp/.svelte-kit`.
 - **Vendored MCP SDK**: `@modelcontextprotocol/server`, `/client` and `/core`
-  are installed from tarballs in `vendor/`, built from the draft SEP-3415
-  branch of [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)
-  plus one commit ([`events-sep-3415-serverless`](https://github.com/clareliguori/mcp-typescript-sdk/tree/events-sep-3415-serverless)
-  on the fork) adding `EventsExtension.settled()` and the
-  `webhookRetryDelaysMs` option (not used here; the servers keep the default
-  schedule). A root `overrides` entry pins every package to
+  are installed from tarballs in `vendor/`, built from the SDK's merge commit
+  of [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209) (`abf757e`, unreleased). It includes `settled()`,
+  `replay: false`, `webhookRetryDelaysMs` and `webhookRetryQueue`, which
+  were missing from the draft. A root `overrides` entry pins every package to
   the vendored core. Regenerate the tarballs as `DEVELOPMENT.md` (Install)
   describes, then run `npm install`. The Events APIs live on the `ext/events`
   subpaths (`@modelcontextprotocol/server/ext/events`, `.../client/ext/events`,
@@ -397,8 +395,7 @@ it runs as part of `npm test`.
   1. **Every path that emits awaits `settleDeliveries(events)`** before the
      invocation returns. `emit()` resolves before delivery; the SDK delivers
      and retries off the caller's path, and Lambda freezes the instance once
-     the handler returns. `settled()` is the vendored-SDK addition that makes
-     this work. The servers keep the SDK's default retry schedule (5 attempts,
+     the handler returns. `settled({ signal })` is what makes this work. The servers keep the SDK's default retry schedule (5 attempts,
      about 8 minutes with send timeouts), so the chain must stay ordered:
      retry schedule < `SETTLE_DEADLINE_MS` (9 min) < Lambda timeout (10 min,
      `mcp-server-construct.ts`). Request paths can't wait that long (API
@@ -425,11 +422,11 @@ it runs as part of `npm test`.
   4. **The DynamoDB store writes with `UpdateItem`**, so the scheduler's
      `lastDeliveredAt` on the same item survives the SDK's `put` on refresh. It
      skips pre-SEP items (no `principal`); they age out through the table TTL.
-  5. **Expect a `gap` envelope after each cold start.** An instance that first
-     delivers to a subscription created before it started cannot know whether
-     its predecessor dropped events, so the SDK follows the first acknowledged
-     delivery with a `gap`. The receiver forwards it and the agent logs it at
-     INFO; it is not an error.
+  5. **Both event types set `replay: false`.** Each Lambda instance has its
+     own emit buffer and subscribers never resume from a cursor. Without it,
+     an instance that first delivers to a subscription created before it
+     started follows that delivery with a `gap` envelope, on every cold start.
+     With it, every cursor is `null` and no gaps are sent.
   6. The receiver answers **503** (retryable) for an unknown subscription id,
      per SEP-3415, and deduplicates SQS messages on `webhook-id` (unique per
      message, stable across retries), not `eventId` (shared by every

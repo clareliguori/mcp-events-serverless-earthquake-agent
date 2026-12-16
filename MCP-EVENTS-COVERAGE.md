@@ -1,6 +1,6 @@
 # MCP Events Coverage
 
-Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.io/seps/3415-events-extension.md) this sample implements. The servers and the client are built on the draft TypeScript SDK support for SEP-3415 ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)), vendored with two serverless additions (see [DEVELOPMENT.md](DEVELOPMENT.md#install)).
+Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.io/seps/3415-events-extension.md) this sample implements. The servers and the client are built on the official TypeScript SDK's SEP-3415 support ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)), vendored from its merge commit until it is released (see [DEVELOPMENT.md](DEVELOPMENT.md#install)).
 
 **Legend:** ✅ Implemented | ⚠️ Partially implemented | ❌ Not implemented | N/A Not applicable
 
@@ -84,7 +84,7 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| `gap` | ✅ | Sent by the SDK; the receiver verifies it and forwards it on the event queue; the agent logs it. Expect one after the first delivery from each cold Lambda instance (see Known limitations) |
+| `gap` | ✅ | Forwarded by the receiver and logged by the agent. With `replay: false` the servers no longer send them, but the path stays for other servers |
 | `terminated` | ✅ | Same path. The next refresh re-creates the subscription |
 
 ### Unsubscribing (`events/unsubscribe`)
@@ -98,7 +98,7 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Watermark `cursor` in delivered events | ⚠️ | Sent by the SDK, but it is a position in one Lambda instance's emit buffer |
+| Watermark `cursor` in delivered events | N/A | Both event types set `replay: false`, so every cursor is `null` (the SEP allows this for types without replay) |
 | Client persists and replays from cursors | ❌ | Both event types are emit-only; nothing outlives the instance that emitted it |
 | `null` / absent cursor accepted | ✅ | The shared payload schema treats `cursor` as optional and nullable |
 
@@ -111,8 +111,9 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 | `check` functions | ❌ | Their loops run on in-process timers, which Lambda freezes between invocations |
 | `transform`, `onSubscribe`, `onUnsubscribe` | ❌ | Not needed |
 | Pluggable `WebhookSubscriptionStore` | ✅ | `DynamoDBWebhookSubscriptionStore` in `mcp-server-core` |
-| Awaiting delivery before the invocation returns | ✅ | `settled()`, added to the vendored SDK |
-| Configurable retry delays | N/A | `webhookRetryDelaysMs` is in the vendored SDK, but this app keeps the default schedule |
+| Awaiting delivery before the invocation returns | ✅ | `settled({ signal })`, bounded by the handler's deadline |
+| Configurable retry delays | N/A | The SDK has `webhookRetryDelaysMs` and `webhookRetryQueue`; this app keeps the default schedule and waits it out inside the Lambda timeout |
+| `replay: false` on emit-only types | ✅ | Both event types: cursors are always `null`, so cold instances send no `gap` |
 
 ## Client SDK usage
 
@@ -134,5 +135,4 @@ Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.
 
 ## Known limitations
 
-- **A `gap` envelope after each cold start.** When a Lambda instance first delivers to a subscription created before the instance started, the SDK cannot know whether the instance before it held undelivered events, so it sends a `gap` envelope after the first acknowledged delivery. With a shared durable store and short-lived instances this happens on every cold start. The envelopes are harmless here: the agent logs and acknowledges them.
 - **Per-process limits.** `maxSubscriptions`, verification rate limits and delivery suspension are counted per SDK process, so on Lambda they apply per instance.

@@ -235,7 +235,11 @@ describe("SEP-3415 over the real handlers", () => {
     expect(await emitTestQuake(matching)).toEqual({ delivered: true, count: 1 });
     expect(await emitTestQuake(quake({ magnitude: 4.0 }))).toEqual({ delivered: false, count: 0 });
 
+    // Exactly the one event: with replay off, no cursor and no gap envelope.
+    expect(enqueued()).toHaveLength(1);
     const [message] = enqueued();
+    expect(message.body).not.toHaveProperty("type");
+    expect(message.body.cursor ?? null).toBeNull();
     expect(message.group).toBe(CUSTOMER_ID);
     expect(message.dedup).toMatch(/^[\w-]+$/);
     expect(message.dedup).not.toBe(matching.earthquakeId);
