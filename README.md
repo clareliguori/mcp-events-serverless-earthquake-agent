@@ -4,7 +4,7 @@ A sample that demonstrates the webhook delivery mode of the [MCP Events extensio
 by using MCP events to wake a serverless [Strands](https://strandsagents.com)
 agent. The MCP servers and client are built on the official TypeScript SDK's SEP-3415
 support ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)),
-vendored from its merge commit until a release includes it.
+released in version 2.6.0.
 
 ![Screenshot of sample app home page.](/screenshots/Screenshot-Home-Page.png)
 

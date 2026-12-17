@@ -309,15 +309,13 @@ it runs as part of `npm test`.
   identifiers with `_`.
 - Do not edit generated artifacts: `**/dist`, `**/*.tsbuildinfo`,
   `packages/cdk/cdk.out`, `packages/webapp/.svelte-kit`.
-- **Vendored MCP SDK**: `@modelcontextprotocol/server`, `/client` and `/core`
-  are installed from tarballs in `vendor/`, built from the SDK's merge commit
-  of [typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209) (`abf757e`, unreleased). It includes `settled()`,
-  `replay: false`, `webhookRetryDelaysMs` and `webhookRetryQueue`, which
-  were missing from the draft. A root `overrides` entry pins every package to
-  the vendored core. Regenerate the tarballs as `DEVELOPMENT.md` (Install)
-  describes, then run `npm install`. The Events APIs live on the `ext/events`
-  subpaths (`@modelcontextprotocol/server/ext/events`, `.../client/ext/events`,
-  `.../core/ext/events`), not the package roots.
+- **MCP SDK**: `@modelcontextprotocol/server`, `/client` and `/core` are
+  pinned to 2.6.0, the first release with SEP-3415 Events
+  ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)).
+  The Events APIs are marked experimental and may change in a minor release,
+  so bump all three together and run the e2e suite. They live on the
+  `ext/events` subpaths (`@modelcontextprotocol/server/ext/events`,
+  `.../client/ext/events`, `.../core/ext/events`), not the package roots.
 
 ## AWS guidance
 

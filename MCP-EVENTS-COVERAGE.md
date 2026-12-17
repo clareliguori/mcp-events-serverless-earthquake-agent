@@ -1,6 +1,6 @@
 # MCP Events Coverage
 
-Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.io/seps/3415-events-extension.md) this sample implements. The servers and the client are built on the official TypeScript SDK's SEP-3415 support ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)), vendored from its merge commit until it is released (see [DEVELOPMENT.md](DEVELOPMENT.md#install)).
+Tracks which parts of [SEP-3415: Events Extension](https://modelcontextprotocol.io/seps/3415-events-extension.md) this sample implements. The servers and the client are built on the official TypeScript SDK's SEP-3415 support ([typescript-sdk#3209](https://github.com/modelcontextprotocol/typescript-sdk/pull/3209)), released in version 2.6.0.
 
 **Legend:** ✅ Implemented | ⚠️ Partially implemented | ❌ Not implemented | N/A Not applicable
 
